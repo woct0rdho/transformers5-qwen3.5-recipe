@@ -24,7 +24,10 @@ having and why the useful bytes are a small fraction of what the device moves.
 
 `prefetch_ple_rows()` starts that gather for a batch whose tokens are already known on the host. A training
 loop that reads its next batch while the current step's backward is still running hides the reads entirely.
-`PleDiskState` keeps a few prefetched payloads so accumulating several batches does not evict them.
+The batch is resolved one independent n-gram history per row, and padded positions are rewritten to the
+layer's EOS before the arithmetic, exactly as the model rewrites its PLE input ids, so a physical B4 or B16
+batch predicts the same row set its forward will ask for. `PleDiskState` keeps a few prefetched payloads so
+accumulating several batches does not evict them.
 
 Every access fails closed: an unexpected tensor shape or type, a table that still holds a payload, a row id
 outside the table, and a duplicate row id in one lookup all raise rather than serve the wrong bytes.
@@ -285,17 +288,48 @@ class NgramIdSource:
     def head_count(self) -> int:
         return (self.ngram_size - 1) * self.heads_per_ngram
 
-    def ids_from_tokens(self, tokens: np.ndarray) -> np.ndarray:
-        """The table's row ids for one sequence: [tokens, heads], the layer's own arithmetic in numpy.
+    def ids_from_tokens(
+        self,
+        tokens: np.ndarray | Sequence[int],
+        valid: np.ndarray | Sequence[Sequence[int]] | None = None,
+    ) -> np.ndarray:
+        """The table's row ids for one sequence or a whole batch: the layer's own arithmetic in numpy.
+
+        `tokens` is `[tokens]` or `[batch, tokens]`, and the return is `[tokens, heads]` or
+        `[batch, tokens, heads]`. Every row carries its own EOS prefix and segment history: the batch is
+        not one concatenated sequence, so one sample's tokens never become another sample's n-gram.
+
+        `valid` is the batch's per-token mask (nonzero keeps the token). Masked positions are rewritten
+        to the layer's EOS before the arithmetic, which is what `Qwen4ExpTextModel` does to
+        `ple_input_ids` with the recurrent mask before it calls the layer, so a right-padded batch
+        predicts the rows its forward will ask for. An EOS resets the n-gram segment, so skipping the
+        rewrite would change the ids in the padded tail and miss the cache.
 
         The layer's forward computes this on the device from the batch's token ids, so this only has to
         agree with it for the rows the forward will ask for. It is a pure function of the token ids, and the
         result is never trusted on its own: a prefetched payload is only used when the row ids the layer
         computes for the same lookup match it, so a disagreement costs a gather and nothing else.
         """
-        tokens = np.asarray(tokens, dtype=np.int64).reshape(-1)
+        tokens = np.asarray(tokens, dtype=np.int64)
+        single = tokens.ndim == 1
+        if single:
+            tokens = tokens[None, :]
+        if tokens.ndim != 2:
+            raise PleDiskError(
+                f"expected tokens of shape [tokens] or [batch, tokens], got {tokens.shape}"
+            )
         if tokens.size == 0:
             raise PleDiskError("expected a non-empty token sequence")
+        if valid is not None:
+            mask = np.asarray(valid, dtype=bool)
+            if single and mask.ndim == 1:
+                mask = mask[None, :]
+            if mask.shape != tokens.shape:
+                raise PleDiskError(
+                    f"the validity mask is {mask.shape}, expected {tokens.shape}"
+                )
+            tokens = np.where(mask, tokens, self.eos_token_id)
+        batch, length = tokens.shape
         if self.multipliers.size < self.ngram_size:
             raise PleDiskError(
                 f"{self.multipliers.size} multipliers for an n-gram of {self.ngram_size}"
@@ -306,25 +340,30 @@ class NgramIdSource:
                 f"expected {heads} heads, got {self.head_vocab_sizes.size} sizes and {self.head_offsets.size} offsets"
             )
 
+        # One EOS-prefixed history per row, so the `cummax` segment reset below never sees a neighbour.
         history = np.concatenate(
-            [np.full(self.context_len, self.eos_token_id, dtype=np.int64), tokens]
+            [
+                np.full((batch, self.context_len), self.eos_token_id, dtype=np.int64),
+                tokens,
+            ],
+            axis=1,
         )
-        positions = np.arange(history.size, dtype=np.int64)
+        positions = np.arange(history.shape[1], dtype=np.int64)[None, :]
         eos_positions = np.where(history == self.eos_token_id, positions, -1)
         previous_eos = np.concatenate(
-            [np.full(1, -1, dtype=np.int64), np.maximum.accumulate(eos_positions)[:-1]]
+            [
+                np.full((batch, 1), -1, dtype=np.int64),
+                np.maximum.accumulate(eos_positions, axis=1)[:, :-1],
+            ],
+            axis=1,
         )
         position_in_segment = positions - (previous_eos + 1)
         shifted = []
         for shift in range(self.ngram_size):
             source = positions - shift
-            shifted.append(
-                np.where(
-                    (position_in_segment >= shift) & (source >= 0),
-                    history[np.clip(source, 0, None)],
-                    self.eos_token_id,
-                )[-tokens.size :]
-            )
+            values = np.take_along_axis(history, np.clip(source, 0, None), axis=1)
+            keep = (position_in_segment >= shift) & (source >= 0)
+            shifted.append(np.where(keep, values, self.eos_token_id)[:, -length:])
 
         blocks = []
         for ngram in range(2, self.ngram_size + 1):
@@ -337,11 +376,13 @@ class NgramIdSource:
                         mixed, shifted[position] * self.multipliers[position]
                     )
             with np.errstate(over="ignore"):
-                mixed = np.remainder(mixed[:, None], width[None, :])
+                mixed = np.remainder(mixed[:, :, None], width[None, None, :])
             blocks.append(
-                mixed + self.head_offsets[None, start : start + self.heads_per_ngram]
+                mixed
+                + self.head_offsets[None, None, start : start + self.heads_per_ngram]
             )
-        return np.concatenate(blocks, axis=1)
+        ids = np.concatenate(blocks, axis=2)
+        return ids[0] if single else ids
 
 
 @dataclass
@@ -522,7 +563,9 @@ def _ple_embedding_forward(module: Any, input: torch.Tensor) -> torch.Tensor:
         )
 
     started = time.perf_counter()
-    rows, inverse = torch.unique(input.reshape(-1), sorted=False, return_inverse=True)
+    # Sorted, so the row vector is the one `np.unique` gives the prefetch: a payload is reused only
+    # when the whole vector matches, and on CUDA `sorted=False` is only a hint about the order.
+    rows, inverse = torch.unique(input.reshape(-1), sorted=True, return_inverse=True)
     state.seconds["unique"] += time.perf_counter() - started
     started = time.perf_counter()
     rows_cpu = (
@@ -670,9 +713,15 @@ def require_ple_disk_residency(
 
 
 def prefetch_ple_rows(
-    model: torch.nn.Module, input_ids: torch.Tensor | np.ndarray | Sequence[int]
+    model: torch.nn.Module,
+    input_ids: torch.Tensor | np.ndarray | Sequence[int],
+    attention_mask: torch.Tensor | np.ndarray | Sequence[Sequence[int]] | None = None,
 ) -> int:
     """Read the rows a batch of token ids will ask for, so the forward that follows finds them cached.
+
+    `input_ids` is `[tokens]` or `[batch, tokens]`, so one call covers the whole physical batch
+    (B1, B4 or B16). `attention_mask` is the collator's matching per-token mask, and masked positions
+    are rewritten to the layer's EOS before the id arithmetic, as the model rewrites its PLE input.
 
     The tokens have to be on the host: a training loop reads its next batch while the current step is still
     on the device, and copying them from the device would wait for work that is already queued. Returns the
@@ -693,8 +742,18 @@ def prefetch_ple_rows(
         tokens = input_ids.detach().numpy()
     else:
         tokens = np.asarray(input_ids)
+    valid = None
+    if attention_mask is not None:
+        if isinstance(attention_mask, torch.Tensor):
+            if attention_mask.device.type != "cpu":
+                raise PleDiskError(
+                    "prefetch_ple_rows() needs the host attention mask, not a device tensor"
+                )
+            valid = attention_mask.detach().numpy()
+        else:
+            valid = np.asarray(attention_mask)
     started = time.perf_counter()
-    ids = state.id_source.ids_from_tokens(tokens)
+    ids = state.id_source.ids_from_tokens(tokens, valid)
     with state._lock:
         state.seconds["prefetch_ids"] += time.perf_counter() - started
     if ids.min() < 0 or ids.max() >= state.geometry.rows:

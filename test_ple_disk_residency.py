@@ -371,6 +371,44 @@ def test_ngram_ids_follow_eos_boundaries() -> None:
     assert np.array_equal(ids, recorder.seen[0].numpy())
 
 
+def test_batch_ids_match_the_layer() -> None:
+    layer, recorder = _layer()
+    tokens = torch.randint(0, 256, (4, 64), dtype=torch.long)
+    valid = torch.ones_like(tokens, dtype=torch.bool)
+    valid[1, 48:] = False
+    valid[2, 1:] = False
+    tokens = tokens.masked_fill(~valid, 17)
+    layer(tokens.masked_fill(~valid, layer.eos_token_id), None)
+    assert recorder.seen is not None
+    ids = NgramIdSource.from_layer(layer).ids_from_tokens(tokens.numpy(), valid.numpy())
+    assert ids.shape == (4, 64, (layer.ngram_size - 1) * layer.heads_per_ngram)
+    assert np.array_equal(ids, recorder.seen.numpy())
+
+
+def test_batch_histories_do_not_cross_rows() -> None:
+    layer, _recorder = _layer()
+    source = NgramIdSource.from_layer(layer)
+    tokens = torch.randint(0, 256, (3, 32), dtype=torch.long)
+    valid = torch.ones_like(tokens, dtype=torch.bool)
+    valid[2, 20:] = False
+    tokens = tokens.masked_fill(~valid, 17)
+    batched = source.ids_from_tokens(tokens.numpy(), valid.numpy())
+    for row in range(tokens.shape[0]):
+        single = source.ids_from_tokens(tokens[row].numpy(), valid[row].numpy())
+        assert np.array_equal(batched[row], single)
+
+
+def test_batch_ids_reject_an_unservable_batch() -> None:
+    layer, _recorder = _layer()
+    source = NgramIdSource.from_layer(layer)
+    with pytest.raises(PleDiskError, match="validity mask"):
+        source.ids_from_tokens(
+            np.zeros((2, 8), dtype=np.int64), np.ones((2, 7), dtype=bool)
+        )
+    with pytest.raises(PleDiskError, match=r"\[tokens\] or \[batch, tokens\]"):
+        source.ids_from_tokens(np.zeros((2, 3, 4), dtype=np.int64))
+
+
 def test_prefetch_uses_the_layer_arithmetic(tmp_path, monkeypatch) -> None:
     geometry, payload = _table(tmp_path, rows=2048)
     state = _state(geometry)
@@ -385,6 +423,71 @@ def test_prefetch_uses_the_layer_arithmetic(tmp_path, monkeypatch) -> None:
     assert cached is not None
     table = np.frombuffer(payload, dtype=np.uint8).reshape(geometry.rows, _ROW_BYTES)
     assert np.array_equal(cached.numpy(), table[rows])
+
+
+def test_prefetch_covers_a_padded_batch(tmp_path, monkeypatch) -> None:
+    geometry, payload = _table(tmp_path, rows=2048)
+    state = _state(geometry)
+    layer, _recorder = _layer(rows=2048)
+    state.layer = layer
+    state.id_source = NgramIdSource.from_layer(layer)
+    monkeypatch.setattr(ple, "_STATE", state)
+    tokens = torch.randint(0, 256, (4, 64), dtype=torch.long)
+    valid = torch.ones_like(tokens, dtype=torch.bool)
+    valid[1, 40:] = False
+    tokens = tokens.masked_fill(~valid, 17)
+    assert ple.prefetch_ple_rows(torch.nn.Module(), tokens, valid.long()) > 0
+    rows = np.unique(
+        state.id_source.ids_from_tokens(tokens.numpy(), valid.numpy()).reshape(-1)
+    )
+    # the batch is the union of its rows, not the first row plus one concatenated history
+    per_row = np.unique(
+        np.concatenate(
+            [
+                state.id_source.ids_from_tokens(
+                    tokens[row].numpy(), valid[row].numpy()
+                ).reshape(-1)
+                for row in range(tokens.shape[0])
+            ]
+        )
+    )
+    assert np.array_equal(rows, per_row)
+    cached = state.cached(rows)
+    assert cached is not None
+    table = np.frombuffer(payload, dtype=np.uint8).reshape(geometry.rows, _ROW_BYTES)
+    assert np.array_equal(cached.numpy(), table[rows])
+
+
+def test_prefetch_serves_the_forward_of_a_batched_layer(tmp_path, monkeypatch) -> None:
+    geometry, payload = _table(tmp_path, rows=2048)
+    state = _state(geometry)
+    monkeypatch.setattr(ple, "_STATE", state)
+
+    tokens = torch.randint(0, 256, (4, 64), dtype=torch.long)
+    valid = torch.ones_like(tokens, dtype=torch.bool)
+    valid[1, 48:] = False
+    valid[2, 1:] = False
+    tokens = tokens.masked_fill(~valid, 17)
+
+    layer, _recorder = _layer(rows=2048)
+    cast(Any, layer).ngram_embedding = _module(geometry, payload, resident=False)
+    state.layer = layer
+    state.id_source = NgramIdSource.from_layer(layer)
+    ple_input_ids = tokens.masked_fill(~valid, layer.eos_token_id)
+
+    assert ple.prefetch_ple_rows(torch.nn.Module(), tokens, valid.long()) > 0
+    patched = layer(ple_input_ids, None)
+
+    # the prefetch was consumed and the forward read nothing: one gather in total, no miss
+    assert state.prefetch_hits == 1
+    assert state.cache_misses == 0
+    assert state.reader.gathers == 1
+
+    resident_layer, _ = _layer(rows=2048)
+    cast(Any, resident_layer).ngram_embedding = _module(
+        geometry, payload, resident=True
+    )
+    assert torch.equal(patched, resident_layer(ple_input_ids, None))
 
 
 def test_prefetch_ignores_device_tokens(tmp_path, monkeypatch) -> None:

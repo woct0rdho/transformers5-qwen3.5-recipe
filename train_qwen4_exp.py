@@ -168,10 +168,11 @@ def main():
     data_collator = fixed_length_lm_collator
     if os.environ.get("QWEN4_PLE_ON_DISK") == "1":
         # The collator runs on the host before the forward, while the previous step's kernels are still
-        # queued, which is where the PLE rows for the next batch are worth reading.
+        # queued, which is where the PLE rows for the next batch are worth reading. The whole physical
+        # batch is prefetched, with its padding mask, so B1, B4 and B16 all start their read here.
         def prefetching_collator(features):
             batch = fixed_length_lm_collator(features)
-            prefetch_ple_rows(model, batch["input_ids"][0])
+            prefetch_ple_rows(model, batch["input_ids"], batch["attention_mask"])
             return batch
 
         data_collator = prefetching_collator
