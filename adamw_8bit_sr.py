@@ -274,11 +274,19 @@ def _adamw_kernel(
         tl.max(tl.where(mask, tl.abs(moment2), 0.0), axis=0), 1e-38
     )
 
-    # one counter-based word per element, sliced into the three uniforms this step needs
-    word = (tl.rand(seed, offsets) * 4294967296.0).to(tl.int32)
-    uniform1 = (word & 255).to(tl.float32) * (1.0 / 256.0)
-    uniform2 = ((word >> 8) & 255).to(tl.float32) * (1.0 / 256.0)
-    uniform3 = ((word >> 16) & 65535).to(tl.float32) * (1.0 / 65536.0)
+    # Three independent dithers from one Philox call: `randint4x` returns four int32 streams out
+    # of a single counter block, which is the cheapest entry point (one call instead of two or
+    # three) and never shares a number between two dithers. Do not build a dither out of a
+    # float32: `rand * 2**32` cannot be represented (values >= 2**31 saturate the int32 cast),
+    # which left half the elements with the same draw and biased every rounding towards zero.
+    # The masks keep the ranges explicit (and the code correct if a Triton version hands out
+    # signed streams instead), the top bits are used because they are the best mixed ones, and
+    # the write dither is cast back to int32 because `_stochastic_bits` masks it with -65536.
+    noise1, noise2, noise3, _ = tl.randint4x(seed, offsets)
+    uniform1 = ((noise1 >> 24) & 255).to(tl.float32) * (1.0 / 256.0)
+    uniform2 = ((noise2 >> 24) & 255).to(tl.float32) * (1.0 / 256.0)
+    # uniform3 in [0, 65536), added to the mantissa bits
+    uniform3 = ((noise3 >> 16) & 65535).to(tl.int32)
     code1 = _quantize(moment1, new_absmax1, uniform1, True, SR_STATE)
     code2 = _quantize(moment2, new_absmax2, uniform2, False, SR_STATE)
 
@@ -290,7 +298,7 @@ def _adamw_kernel(
     new_param = param + update
     new_param = new_param * (1.0 - lr * weight_decay)
     if SR_WRITE:
-        new_param = _stochastic_bits(new_param, (uniform3 * 65536.0).to(tl.int32))
+        new_param = _stochastic_bits(new_param, uniform3)
 
     tl.store(s1_ptr + offsets, code1, mask=mask)
     tl.store(s2_ptr + offsets, code2, mask=mask)
