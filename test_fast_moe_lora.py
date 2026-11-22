@@ -250,8 +250,6 @@ def test_packed_expert_projection_backward_is_exact_logical_jacobian(
 def sync_debug_mode():
     """Have the CUDA runtime report the synchronizing operations a call performs."""
 
-    if not hasattr(torch.cuda, "set_sync_debug_mode"):
-        pytest.skip("torch.cuda.set_sync_debug_mode is unavailable")
     torch.cuda.set_sync_debug_mode("warn")
     yield
     torch.cuda.set_sync_debug_mode("default")

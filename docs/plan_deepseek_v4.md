@@ -278,8 +278,8 @@ The isolated per-layer medians below are from the earlier accepted toolchain. In
 |---|---:|---:|---:|
 | DeepSeek route gather | 42.26 ms | 23.93 ms | 66.19 ms |
 | DeepSeek weighted combine | 51.22 ms | 52.71 ms | 103.93 ms |
-| Top-six selection | — | — | 1.61 ms |
-| Routing/indexing family (including sort/scan) | — | — | 201.4 ms |
+| Top-six selection | - | - | 1.61 ms |
+| Routing/indexing family (including sort/scan) | - | - | 201.4 ms |
 
 The gather/combine total is 170.1 ms versus 136.5 ms for the isolated gather/combine medians (141.6 ms including top-six), about 25% above. This is a Triton 3.9 retune candidate. Do not treat routing as closed from the earlier toolchain's numbers.
 

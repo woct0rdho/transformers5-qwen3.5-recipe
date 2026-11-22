@@ -3,7 +3,7 @@
 `gdn_wu_recompute.recompute_w_u` is a drop-in for `fla.ops.gated_delta_rule.wy_fast.recompute_w_u_fwd`:
 same three inputs, same two outputs, called from inside FLA's own autograd function where the call is
 not tracked by autograd. These tests run both kernels on the same tensors and compare, then check the
-contract the caller depends on -- the head axis each output carries, the gate-free path, determinism,
+contract the caller depends on - the head axis each output carries, the gate-free path, determinism,
 and that a tiling that cannot be honoured fails closed instead of summing part of a chunk.
 """
 

@@ -18,10 +18,6 @@ from adamw_8bit_sr import (
     is_routed_expert_adapter,
 )
 
-cuda = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="the fused kernel needs a GPU"
-)
-
 
 def test_dynamic_qmap_matches_bitsandbytes() -> None:
     bitsandbytes_functional = pytest.importorskip("bitsandbytes.functional")
@@ -73,7 +69,6 @@ def _reference_step(
     )
 
 
-@cuda
 def test_kernel_matches_the_bitsandbytes_reference() -> None:
     torch.manual_seed(0)
     n, lr, betas, eps, weight_decay, step = 8192, 1e-4, (0.9, 0.999), 1e-8, 1e-2, 101
@@ -136,7 +131,6 @@ def test_kernel_matches_the_bitsandbytes_reference() -> None:
     assert (delta > 0).float().mean() < 0.5
 
 
-@cuda
 def test_stochastic_write_makes_the_decay_apply() -> None:
     torch.manual_seed(0)
     n, lr, weight_decay, steps = 1 << 16, 1e-4, 1e-2, 40
@@ -167,7 +161,6 @@ def test_stochastic_write_makes_the_decay_apply() -> None:
     assert after == before  # round-to-nearest BF16 discards the whole decay
 
 
-@cuda
 def test_stochastic_state_is_unbiased() -> None:
     torch.manual_seed(0)
     n, lr, steps = 1 << 16, 1e-4, 64
@@ -194,7 +187,6 @@ def test_stochastic_state_is_unbiased() -> None:
     assert state["state1"].unique().numel() > 8  # the codes really are spread out
 
 
-@cuda
 def test_routed_expert_decay_is_separate() -> None:
     torch.manual_seed(0)
     routed = torch.full(
@@ -221,7 +213,6 @@ def test_routed_expert_decay_is_separate() -> None:
     assert dense.mean() < 0.5  # dense decayed
 
 
-@cuda
 def test_small_parameters_keep_a_float32_state() -> None:
     torch.manual_seed(0)
     param = (
@@ -236,7 +227,6 @@ def test_small_parameters_keep_a_float32_state() -> None:
     assert param.mean() < 0.1 * (1 + 1e-3)  # the update ran
 
 
-@cuda
 def test_state_dict_keeps_the_bitsandbytes_schema() -> None:
     param = torch.zeros(8192, dtype=torch.bfloat16, device="cuda", requires_grad=True)
     optimizer = AdamW8bitSR(
@@ -271,7 +261,6 @@ def test_state_dict_keeps_the_bitsandbytes_schema() -> None:
         assert torch.equal(again["state"][0][BNB_QUANT_KEY][key], value), key
 
 
-@cuda
 def test_closed_form_quantizer_is_nearest() -> None:
     """The code the kernel stores is the nearest codebook entry (brute-force check).
 
@@ -315,7 +304,6 @@ def test_closed_form_quantizer_is_nearest() -> None:
     assert agree > 0.999, agree
 
 
-@cuda
 def test_state_dict_does_not_disturb_the_live_state() -> None:
     """Saving must not move the live 8-bit tensors: the layout hook rebuilds the payload."""
 
@@ -343,3 +331,85 @@ def test_state_dict_does_not_disturb_the_live_state() -> None:
     # and a further step still works and keeps the parameters finite
     optimizer.step()
     assert torch.isfinite(param).all()
+
+
+def test_load_state_dict_restores_the_schedule_lr_only() -> None:
+    """`lr` follows the checkpoint. betas, eps and decays stay in charge of the new run.
+
+    The checkpointed `lr` is the scheduler's position, not a hyperparameter choice, so resume must
+    restore it exactly as `Optimizer.load_state_dict` does. Everything else the new optimizer was
+    constructed with stays: silently restoring a previous run's decay is how a new value gets lost.
+    """
+
+    torch.manual_seed(0)
+    param = (
+        (torch.rand(8192, device="cuda") * 0.05).to(torch.bfloat16).requires_grad_(True)
+    )
+    param.grad = (torch.randn(8192, device="cuda") * 1e-3).to(torch.bfloat16)
+    saved = AdamW8bitSR(
+        [("dense", param)], lr=2e-4, betas=(0.9, 0.999), eps=1e-8, weight_decay=1e-2
+    )
+    saved.step()
+    payload = saved.state_dict()
+    assert payload["param_groups"][0]["lr"] == 2e-4
+
+    resumed = AdamW8bitSR(
+        [("dense", param)],
+        lr=5e-4,
+        betas=(0.95, 0.999),
+        eps=1e-6,
+        weight_decay=0.0,
+        routed_expert_decay=1e-3,
+    )
+    resumed.load_state_dict(payload)
+    groups = resumed.param_groups
+    assert [len(group["params"]) for group in groups] == [1, 0]
+    # the schedule position comes back, in both groups exactly as stock Optimizer would
+    assert groups[0]["lr"] == 2e-4
+    assert groups[1]["lr"] == 2e-4
+    # the live hyperparameters stay in charge
+    assert groups[0]["betas"] == (0.95, 0.999)
+    assert groups[0]["eps"] == 1e-6
+    assert groups[0]["weight_decay"] == 0.0
+    # the restored moments and step survive too, so the first resumed step is a real resume
+    assert resumed.state[param]["step"] == saved.state[param]["step"]
+
+
+def test_resume_runs_the_first_step_at_the_checkpointed_lr() -> None:
+    """Trainer's resume order needs the checkpointed lr: scheduler reload does not reapply it.
+
+    `Trainer._load_optimizer_and_scheduler` loads `optimizer.pt` before `scheduler.pt`, and the
+    scheduler only writes the group lr when `step()` runs - after the first resumed
+    `optimizer.step()`. Before the fix, that first step ran at a fresh run's peak lr.
+    """
+
+    def build() -> tuple[AdamW8bitSR, torch.optim.lr_scheduler.LambdaLR]:
+        optimizer = AdamW8bitSR([("dense", param)], lr=1e-4)
+        # a decayed schedule: the lr of every later step differs from the initial peak
+        scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer, lambda epoch: 0.5 if epoch >= 3 else 1.0
+        )
+        return optimizer, scheduler
+
+    torch.manual_seed(0)
+    param = (
+        (torch.rand(8192, device="cuda") * 0.05).to(torch.bfloat16).requires_grad_(True)
+    )
+    param.grad = (torch.randn(8192, device="cuda") * 1e-3).to(torch.bfloat16)
+
+    optimizer, scheduler = build()
+    for _ in range(3):
+        optimizer.step()
+        scheduler.step()
+    expected_lr = scheduler.get_last_lr()[0]
+    assert expected_lr == 5e-5  # the schedule has decayed past the peak
+    optimizer_payload = optimizer.state_dict()
+    scheduler_payload = scheduler.state_dict()
+
+    # a resumed run: fresh optimizer and scheduler, restored in Trainer's order
+    resumed_optimizer, resumed_scheduler = build()
+    # a fresh peak, before the load
+    assert resumed_optimizer.param_groups[0]["lr"] == 1e-4
+    resumed_optimizer.load_state_dict(optimizer_payload)
+    resumed_scheduler.load_state_dict(scheduler_payload)
+    assert resumed_optimizer.param_groups[0]["lr"] == expected_lr

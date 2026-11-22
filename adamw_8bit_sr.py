@@ -541,7 +541,14 @@ class AdamW8bitSR(torch.optim.Optimizer):
             state = self.state[param]
             state.clear()
             state.update(entry)
-        # The live hyperparameters (decay, betas) stay in charge: the checkpoint's values are what
-        # the previous run used, and silently restoring them is how a new decay value gets lost.
-        for group in groups:
+        # The live hyperparameters (betas, eps, decays) stay in charge: the checkpoint's values are what
+        # the previous run used, and silently restoring them is how a new decay value gets lost. `lr` is
+        # the exception: the scheduler owns it, and the checkpointed value is the schedule position the
+        # next step should use, not a hyperparameter choice. Trainer loads the optimizer before the
+        # scheduler, and the scheduler does not write the group lr until its next `step()`, which runs
+        # after the first resumed `optimizer.step()`, so without this the first resumed step would run
+        # at a fresh run's initial lr.
+        for group, saved_group in zip(groups, saved_groups):
             group.setdefault("lr", self.defaults["lr"])
+            if "lr" in saved_group:
+                group["lr"] = saved_group["lr"]
