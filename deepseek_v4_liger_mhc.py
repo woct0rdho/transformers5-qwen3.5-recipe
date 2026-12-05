@@ -976,7 +976,7 @@ def _patched_mhc_connection_forward(
         self.fn,
         self.base,
         self.scale,
-        rms_eps=self.input_norm.eps,
+        rms_eps=self.input_norm.variance_epsilon,
         hc_eps=self.hc_eps,
     )
 
@@ -1016,7 +1016,7 @@ def _patched_mhc_head_forward(
         self.hc_fn,
         self.hc_base,
         self.hc_scale,
-        rms_eps=self.input_norm.eps,
+        rms_eps=self.input_norm.variance_epsilon,
         hc_eps=self.eps,
     )
 

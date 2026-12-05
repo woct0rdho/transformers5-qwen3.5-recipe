@@ -62,12 +62,12 @@ def is_exhaustive_at(
 
 
 def _guard_values(module: Qwen4ExpTextQSAIndexer) -> tuple[int, int]:
-    """The block top-k and compress ratio the guard needs, with the optional fields narrowed."""
+    """The block top-k and compress ratio the guard needs, derived as the indexer does."""
 
-    block_topk, compress_ratio = module.block_topk, module.compress_ratio
-    if block_topk is None or compress_ratio is None:
+    token_budget, compress_ratio = module.token_budget, module.compress_ratio
+    if not token_budget or not compress_ratio:
         raise RuntimeError("Qwen4-Exp QSA indexer has no budget or compress ratio")
-    return block_topk, compress_ratio
+    return token_budget // compress_ratio, compress_ratio
 
 
 def _identity_mask(attention_mask: torch.Tensor) -> torch.Tensor:
@@ -123,12 +123,13 @@ def reference_indexer_mask(
 
 
 def _validate_qwen4_indexer(name: str, module: Qwen4ExpTextQSAIndexer) -> None:
+    block_topk, compress_ratio = _guard_values(module)
     if (
         module.index_n_heads != EXPECTED_INDEX_HEADS
         or module.index_kv_heads != EXPECTED_INDEX_KV_HEADS
         or module.index_head_dim != EXPECTED_INDEX_HEAD_DIM
-        or module.compress_ratio != EXPECTED_COMPRESS_RATIO
-        or module.block_topk != EXPECTED_BLOCK_TOPK
+        or compress_ratio != EXPECTED_COMPRESS_RATIO
+        or block_topk != EXPECTED_BLOCK_TOPK
     ):
         raise RuntimeError(
             f"Qwen4-Exp QSA indexer {name!r} does not match "

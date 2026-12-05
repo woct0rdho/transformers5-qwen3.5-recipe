@@ -188,7 +188,7 @@ def _unweighted_liger_forward(
     return LigerRMSNormFunction.apply(
         hidden_states,
         None,
-        self.eps,
+        self.variance_epsilon,
         0.0,
         "llama",
         True,

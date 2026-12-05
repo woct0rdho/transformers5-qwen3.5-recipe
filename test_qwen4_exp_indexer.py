@@ -48,7 +48,9 @@ def test_identity_mask_float_is_the_additive_identity() -> None:
 
 
 def _fake_indexer(block_topk: int, compress_ratio: int, reference) -> SimpleNamespace:
-    module = SimpleNamespace(block_topk=block_topk, compress_ratio=compress_ratio)
+    module = SimpleNamespace(
+        token_budget=block_topk * compress_ratio, compress_ratio=compress_ratio
+    )
     setattr(module, _REFERENCE_ATTRIBUTE, reference)
     return module
 
@@ -91,7 +93,7 @@ def test_wrapper_skips_when_exhaustive_and_delegates_otherwise() -> None:
 
 
 def test_wrapper_requires_the_reference() -> None:
-    module = SimpleNamespace(block_topk=512, compress_ratio=4)
+    module = SimpleNamespace(token_budget=512 * 4, compress_ratio=4)
     with pytest.raises(RuntimeError, match="no reference forward"):
         _qwen4_indexer_forward(
             cast(Any, module),

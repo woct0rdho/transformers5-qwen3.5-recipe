@@ -11,7 +11,7 @@ from transformers.models.deepseek_v4.configuration_deepseek_v4 import (
 )
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4Attention,
-    DeepseekV4CSACompressor,
+    DeepseekV4Compressor,
     DeepseekV4Model,
     apply_rotary_pos_emb,
 )
@@ -201,10 +201,11 @@ def _deepseek_v4_csa_module_forward(
     if kwargs.get("output_attentions", False):
         raise ValueError("DeepSeek V4 CSA does not materialize attention weights")
 
-    compressor = cast(DeepseekV4CSACompressor, module.compressor)
+    compressor = cast(DeepseekV4Compressor, module.compressor)
     if (
         compressor is None
         or compressor.compress_rate != 4
+        or compressor.indexer is None
         or compressor.indexer.index_topk != _COMPRESSED_LENGTH
     ):
         raise ValueError("DeepSeek V4 CSA requires rate 4 and top-k 512")
