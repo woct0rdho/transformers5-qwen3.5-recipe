@@ -66,7 +66,8 @@ def fixed_length_lm_collator(examples):
 
 def main():
     model_dir = Path.home() / "models/qwen4"
-    gguf_file = "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0.gguf"
+    gguf_file = "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
+    gguf_engram = "Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file"
     # The Qwen3.8 tokenizer is the same as Qwen3.5/3.6
     dataset_dir = script_dir / "data_tokenized_qwen3.5"
     output_dir = script_dir / "out_qwen38"
@@ -84,13 +85,15 @@ def main():
     # Off by default: this machine has room for the table, and keeping it resident is faster. Set
     # QWEN4_PLE_ON_DISK=1 to keep the 26.82 GiB payload in the file and gather its rows per forward.
     configure_ple_disk_residency(
-        checkpoint=model_dir / gguf_file,
+        # The split backbone stores the per-layer embedding as a separate engram file.
+        checkpoint=model_dir / gguf_engram,
         enabled=os.environ.get("QWEN4_PLE_ON_DISK") == "1",
     )
 
     tokenizer = AutoTokenizer.from_pretrained(
         model_dir,
         gguf_file=gguf_file,
+        gguf_extra_files=[gguf_engram],
         local_files_only=True,
     )
     assert isinstance(tokenizer, PreTrainedTokenizerBase)
@@ -100,6 +103,7 @@ def main():
     model = AutoModelForCausalLM.from_pretrained(
         model_dir,
         gguf_file=gguf_file,
+        gguf_extra_files=[gguf_engram],
         gguf_mmap_policy="pread",
         local_files_only=True,
         dtype=torch.bfloat16,

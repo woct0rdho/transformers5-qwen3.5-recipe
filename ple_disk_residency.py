@@ -101,9 +101,18 @@ class PleTableGeometry:
                     raise PleDiskError(
                         f"{tensor} has {columns} columns, not whole IQ4_NL blocks"
                     )
+                # A merged split header holds tensors from several files. The table's own file is the one
+                # the reader must open.
+                source = getattr(info, "file", None)
+                path = Path(source.path) if source is not None else Path(header.path)
+                data_start = (
+                    int(source.data_start)
+                    if source is not None
+                    else int(header.data_start)
+                )
                 return cls(
-                    path=Path(header.path),
-                    offset=int(header.data_start + info.offset),
+                    path=path,
+                    offset=int(data_start + info.offset),
                     nbytes=int(info.nbytes),
                     rows=int(info.shape[0]),
                     columns=columns,
@@ -117,7 +126,9 @@ class PleTableGeometry:
     ) -> "PleTableGeometry":
         from transformers.integrations.gguf.reader import GgufHeader
 
-        return cls.from_header(GgufHeader.from_file(str(path)), tensor=tensor)
+        # The engram can be a standalone PLE-only GGUF without `general.architecture`.
+        header = GgufHeader.from_file(str(path), require_architecture=False)
+        return cls.from_header(header, tensor=tensor)
 
 
 class PleRowReader:

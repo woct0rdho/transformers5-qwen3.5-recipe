@@ -13,7 +13,7 @@ python audit_qwen4_exp_training_step.py \
   --profile-output ~/tmp/test_no_unsloth/qwen4_exp/audit/qwen4_exp_training_step_profile.json
 ```
 
-`--profile-output` names the profile report. The Kineto trace is written beside it as `qwen4_exp_training_step_profile.trace.json`. All three canonical commands use `--max-steps 1`. The profile's warm-up and traced updates are the measurement. A separate warm validation run is under `audit/validation/`. The accepted report, profile and trace are under `audit/accepted/`.
+`--profile-output` names the profile report. The Kineto trace is written beside it as `qwen4_exp_training_step_profile.trace.json`. All three canonical commands use `--max-steps 1`. The defaults load the split checkpoint: `--gguf-file` names the first backbone shard and `--gguf-engram` the separate PLE-only file. The profile's warm-up and traced updates are the measurement. A separate warm validation run is under `audit/validation/`. The accepted report, profile and trace are under `audit/accepted/`.
 
 Artifacts:
 - current gate report: `~/tmp/test_no_unsloth/qwen4_exp/audit/qwen4_exp_training_report.json`.
@@ -23,7 +23,7 @@ Artifacts:
 - light-profile runs and backups: `~/tmp/test_no_unsloth/qwen4_exp/profiles/`.
 - QSA launch screen: `~/tmp/test_no_unsloth/qwen4_exp/bench/qsa_bwd_current.json`.
 
-The current audit passes on the active checkpoint, `Qwen3.8-Flash-Next-GSQ-RCO-Q2_0.gguf`: 61.85 GiB resident after load, 448 packed parameters, 64,927,247,360 packed bytes, and 699,678,720 trainable parameters in 792 BF16 adapter tensors across 348 wrapped modules. The current command runs torch `2.15.0+rocm10.3.0a20261101` / HIP `7.18.26434` / Triton `3.9.0`. The accepted baseline ran torch `2.14.0+rocm10.2.0a20261003` / HIP `7.17.26392`.
+The current audit passes on the active split checkpoint, `Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf` plus `Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file`: 61.85 GiB resident after load, 448 packed parameters, 64,927,247,360 packed bytes, and 699,678,720 trainable parameters in 792 BF16 adapter tensors across 348 wrapped modules. The current command runs torch `2.15.0+rocm10.3.0a20261101` / HIP `7.18.26434` / Triton `3.9.0`. The accepted baseline ran torch `2.14.0+rocm10.2.0a20261003` / HIP `7.17.26392`.
 
 One complete update currently costs 9.62 s: 2.75 s forward, 6.75 s backward, 0.03 s gradient clipping and 0.11 s of the optimizer step. The accepted 10.2 baseline was 9.31 s, so the current re-audit is 3.3% slower. Two independent warm validation updates were 9.6176 and 9.6179 s. The load is I/O- and cache-sensitive at 24.98-25.88 s. The first update is compile-cache-sensitive at 10.14-10.34 s and is not used as a speed result.
 
@@ -66,13 +66,15 @@ A physical B4 then B16 full update is the next milestone. The kernels and their 
 
 ### Model
 
-The active checkpoint is `~/models/qwen4/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0.gguf` (66,423,878,496 bytes = 61.86 GiB, `general.file_type = 41`, MOSTLY_Q2_0, quantized by ISTA DASLab).
+The active checkpoint is split. The backbone is `~/models/qwen4/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf` (37,623,740,192 bytes, `general.file_type = 41`, MOSTLY_Q2_0, quantized by ISTA DASLab) and the per-layer embedding table is `~/models/qwen4/Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file` (28,800,138,432 bytes, IQ4_NL). Together they are 66,423,878,624 bytes = 61.86 GiB.
 
 It is a non-uniform mixed-precision conversion of the same base model as the APEX-I-Nano and IQ4_NL files, and the three are directly comparable at `-c 8192 --chunks 1`: PPL 3.6730 against 3.6257 (APEX-I-Nano) and 3.4149 (IQ4_NL). `general.architecture = qwen4exp`, native model type `qwen4_exp_text`.
 
 | Property | Value |
 | --- | --- |
-| tensors | 1224 (448 packed, 61.852 GiB total, 60.470 GiB packed) |
+| tensors | 1224 across the two files (448 packed, 61.852 GiB total, 60.470 GiB packed) |
+| backbone file | `...-00001-of-00002.gguf`, 1223 tensors, 37,623,740,192 bytes |
+| engram file | `...engram-IQ4_NL.gguf_file`, 1 tensor, 28,800,138,432 bytes |
 | decoder layers | 48 |
 | linear attention (GatedDeltaNet) layers | 36 |
 | QSA layers | 12 (indices 3, 7, 11, ..., 47, `attention.compress_ratios = 4`) |
@@ -97,7 +99,7 @@ Types present (GGML id: count, packed bytes): Q2_0 202 / 31.71 GiB, IQ4_NL 8 / 2
 `Q2_0` is `QK2_0 = 64` weights per block in 18 bytes: an fp16 scale, then sixteen bytes holding four consecutive 2-bit codes each, lowest bits first, and code `q` is the level `q - 1` (so -1, 0, 1, 2, times the scale). There is no codebook, which is why this recipe is both cheap to decode and easy to fuse, and why the expert path stopped paying the IQ1_S/IQ2_XXS codebook lookup that dominated the previous checkpoint.
 
 The decoder was verified against the real files before anything was trained on it, and the checks are part of the contract:
-- Structural: the reader derives every tensor's byte size from its block geometry, so a wrong geometry desynchronizes every offset after the first `Q2_0` tensor. With 64 weights per 18 bytes the 1224 tensors lay out to exactly the file's length, 66,423,878,496 bytes, with 0 bytes left over after the last tensor at a 32-byte alignment, and the 202 `Q2_0` tensors account for 34,047,037,440 bytes.
+- Structural: the reader derives every tensor's byte size from its block geometry, so a wrong geometry desynchronizes every offset after the first `Q2_0` tensor. With 64 weights per 18 bytes the two files' 1224 tensors lay out to exactly their lengths: the backbone's 1223 tensors end at 37,623,740,192 bytes and the engram's one tensor at 28,800,138,432 bytes, with 0 bytes left over in either after the last tensor at a 32-byte alignment, and the 202 `Q2_0` tensors account for 34,047,037,440 bytes.
 - Cross-file: seven real `Q2_0` tensors (both routed expert shapes, one shared expert, three attention projections, one PLE projection) decode against the same tensors of the `Qwen3.8-Flash-Next-Q8_0.gguf` conversion, which the already-validated `Q8_0` path decodes. Cosine similarity is 0.856 to 0.936, the least-squares slope 0.83 to 1.00, the intercept at most 2e-5 of the scale, and the relative L2 error 0.35 to 0.55, which is what 2.25 bits per weight buys. The intercept is the sharp check: it is the level offset, so a wrong code mapping would move it far more than the quantization noise does.
 - Reference: a numpy transcription of `dequantize_row_q2_0` from `ggml/src/ggml-quants.c`, written independently of the torch decoder, is bitwise equal to it on real tensor bytes, on 512 synthetic blocks that cover all four codes and all byte positions, and (under `equal_nan`) on fully random bytes, NaN scales included. `~/tmp/test_no_unsloth/qwen4_q2_0_verify.py` runs all of it.
 - Upstream test: `tests/quantization/ggml/test_gguf_integration.py` passes, including the `Q2_0ReferenceTest` and the all-types comparison against `gguf-py`'s numpy decoders, which now names the types `gguf-py` has no numpy decoder for instead of failing on them.
@@ -228,7 +230,7 @@ The ROCm-visible device capacity is 124.0 GiB.
 
 The current peak is 5.50 GiB above the loaded model and 4.19 GiB above the adapter-injected state. Process RSS is `5.26 GiB` after the measured steps and `6.58 GiB` at the end of the process. Process swap stays at `0 B`, and `MemAvailable` is `46.04 GiB` after the measured steps.
 
-The PLE-on-disk mode was not rerun in this 10.3 audit. It moves the 26.82 GiB payload into the file and takes the accepted layout to 39.15 GiB allocated with a 40.69 GiB peak. The prefetch overlaps the reads with the step. The resident table facts are unchanged: the three GatedDeltaNet replacements change no tensor the step keeps, so allocation is identical to the state before them, and the earlier transition stall (96.6 s and 70.3 s, with 2.2 GB of swap) was a 34.1 GiB pinned staging block left by the loader, not the model or kernels. Bounding the reader's staging removed it, and `device_free` after load rose from 24.7 GiB to 54.58 GiB in the current run.
+The PLE-on-disk mode was not rerun in this 10.3 audit. It moves the 26.82 GiB payload into the engram file and takes the accepted layout to 39.15 GiB allocated with a 40.69 GiB peak. The prefetch overlaps the reads with the step. The resident table facts are unchanged: the three GatedDeltaNet replacements change no tensor the step keeps, so allocation is identical to the state before them, and the earlier transition stall (96.6 s and 70.3 s, with 2.2 GB of swap) was a 34.1 GiB pinned staging block left by the loader, not the model or kernels. Bounding the reader's staging removed it, and `device_free` after load rose from 24.7 GiB to 54.58 GiB in the current run.
 
 ### Audit gates and what they prove
 
@@ -296,7 +298,7 @@ Measured on the 10.2 baseline: the warm update went from 10.50 s to 10.21 s with
 
 ### PLE table on disk, and the prefetch that pays for it
 
-The PLE n-gram table is one embedding site at layer 1, 320,001,536 rows of 160 values in IQ4_NL, and it is 26.82 GiB of the checkpoint's 61.85 GiB for a forward that reads sixteen 90-byte rows per token. `ple_disk_residency.py` keeps that payload in the GGUF file and gathers only the rows a forward asks for, which `audit_qwen4_exp_training_step.py --ple-on-disk` and `train_qwen4_exp.py` under `QWEN4_PLE_ON_DISK=1` turn on:
+The PLE n-gram table is one embedding site at layer 1, 320,001,536 rows of 160 values in IQ4_NL, and it is 26.82 GiB of the checkpoint's 61.85 GiB for a forward that reads sixteen 90-byte rows per token. `ple_disk_residency.py` keeps that payload in the engram GGUF file and gathers only the rows a forward asks for, which `audit_qwen4_exp_training_step.py --ple-on-disk` and `train_qwen4_exp.py` under `QWEN4_PLE_ON_DISK=1` turn on:
 - a hook on the GGUF quantizer's state dict replaces the tensor's entry with an empty placeholder, so `from_pretrained` never materializes it, and a second hook on the same class's `param_element_size` reports zero bytes for that parameter. Without the second hook `caching_allocator_warmup` pre-allocates the checkpoint's size and the pool keeps it for the run: measured, the pool sat at 61.99 GiB and the load's peak at 61.85 GiB before the hook, and 36.81 GiB and 36.67 GiB after it.
 - the rows are gathered on the host into a pinned buffer and only those rows are uploaded: 90 bytes per row, about 2.2 MiB per forward, 2000x less than the table.
 - the gathered payload is dequantized by the same `GgufQuantizedParameter.dequantize` kernel the resident path uses, so the values are identical to it by construction. The audit's file-sourced identity `sha256` equals the resident run's.

@@ -23,10 +23,13 @@ _MODEL = Path(
         os.path.expanduser("~/models/qwen3.6/Qwen3.6-35B-A3B-APEX-I-Mini.gguf"),
     )
 )
+# Qwen4 is split: the tensors this test reads are in the first backbone shard.
 _QWEN4_MODEL = Path(
     os.environ.get(
         "GGUF_MMQ_TEST_QWEN4_MODEL",
-        os.path.expanduser("~/models/qwen4/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0.gguf"),
+        os.path.expanduser(
+            "~/models/qwen4/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
+        ),
     )
 )
 

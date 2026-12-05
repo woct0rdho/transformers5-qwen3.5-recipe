@@ -28,7 +28,7 @@ from transformers.integrations.gguf.modules import (
     GgufQwen4ExpIndexerLinear,
 )
 from transformers.integrations.gguf.moe import GgufExperts
-from transformers.integrations.gguf.reader import GgufHeader
+from transformers.integrations.gguf.reader import GgufHeader, read_gguf_header
 from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextAttention,
     Qwen4ExpTextDecoderLayer,
@@ -154,7 +154,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model-dir", type=Path, default=Path("~/models/qwen4").expanduser()
     )
-    parser.add_argument("--gguf-file", default="Qwen3.8-Flash-Next-GSQ-RCO-Q2_0.gguf")
+    parser.add_argument(
+        "--gguf-file", default="Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
+    )
+    parser.add_argument(
+        "--gguf-engram", default="Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file"
+    )
     parser.add_argument(
         "--dataset-dir",
         type=Path,
@@ -224,7 +229,10 @@ def file_inventory(header: GgufHeader) -> dict[str, Any]:
 
 
 def audit_loaded_model(
-    model: torch.nn.Module, loading_info: dict[str, Any], gguf_path: Path
+    model: torch.nn.Module,
+    loading_info: dict[str, Any],
+    gguf_path: Path,
+    extra_files: tuple[Path, ...] | list[Path] = (),
 ) -> dict[str, Any]:
     packed = [
         (name, parameter)
@@ -261,8 +269,9 @@ def audit_loaded_model(
             isinstance(module, Qwen4ExpTextDecoderLayer) for module in model.modules()
         ),
     }
+    header = read_gguf_header(str(gguf_path), [str(path) for path in extra_files])
     expected = {
-        **file_inventory(GgufHeader.from_file(str(gguf_path))),
+        **file_inventory(header),
         "gguf_linears": EXPECTED_GGUF_LINEARS,
         "indexer_linears": EXPECTED_INDEXER_LINEARS,
         "gguf_embeddings": EXPECTED_GGUF_EMBEDDINGS,
@@ -299,7 +308,7 @@ def audit_loaded_model(
         raise RuntimeError("Qwen4-Exp load audit failed: " + "; ".join(errors))
     return observed | {
         "loading_info": clean_loading_info(loading_info),
-        "file_inventory": file_inventory(GgufHeader.from_file(str(gguf_path))),
+        "file_inventory": file_inventory(header),
     }
 
 
@@ -1203,7 +1212,9 @@ def main() -> None:
         "gdn_bwd_dqkwg": install_gdn_bwd_dqkwg(),
         "gdn_wu_recompute": install_gdn_wu_recompute(),
         "ple_disk": configure_ple_disk_residency(
-            checkpoint=args.model_dir / args.gguf_file, enabled=args.ple_on_disk
+            # The split backbone stores the per-layer embedding as a separate engram file.
+            checkpoint=args.model_dir / args.gguf_engram,
+            enabled=args.ple_on_disk,
         ),
         "target_modules_pattern": QWEN4_EXP_TARGET_MODULES_PATTERN,
     }
@@ -1212,6 +1223,7 @@ def main() -> None:
         return AutoModelForCausalLM.from_pretrained(
             args.model_dir,
             gguf_file=args.gguf_file,
+            gguf_extra_files=[args.gguf_engram],
             gguf_mmap_policy="pread",
             local_files_only=True,
             dtype=torch.bfloat16,
@@ -1231,7 +1243,10 @@ def main() -> None:
             model, expected_rows=PLE_TABLE_ROWS, expected_dim=PLE_TABLE_DIM
         )
     report["load_audit"] = audit_loaded_model(
-        model, loading_info, args.model_dir / args.gguf_file
+        model,
+        loading_info,
+        args.model_dir / args.gguf_file,
+        [args.model_dir / args.gguf_engram],
     )
     report["ple"] = audit_ple_table(model)
     report["qsa"] = audit_qsa_indexer(model, model.config, args.sequence_length)
