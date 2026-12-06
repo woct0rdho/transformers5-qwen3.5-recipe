@@ -126,7 +126,7 @@ def require_complete_qwen4_exp_frozen_mmq(report: dict[str, Any]) -> None:
 
 
 def register_qwen4_exp_adapters(
-    lora_config: LoraConfig, model: torch.nn.Module
+    lora_config: LoraConfig, model: torch.nn.Module, *, expert_prior: str
 ) -> LoraConfig:
     """Register ordinary and routed-expert wrappers for one Qwen4-Exp LoraConfig.
 
@@ -140,5 +140,5 @@ def register_qwen4_exp_adapters(
             f"{QWEN4_EXP_TARGET_MODULES_PATTERN!r}."
         )
     register_fast_lora(lora_config, model)
-    register_qwen4_exp_moe_lora(lora_config, model)
+    register_qwen4_exp_moe_lora(lora_config, model, expert_prior=expert_prior)
     return lora_config

@@ -17,9 +17,9 @@ from deepseek_v4_lora import (
     DEEPSEEK_V4_TARGET_MODULES_PATTERN,
     DeepseekV4GgufLoraLinear,
     _RejectedDeepseekV4GroupedLora,
-    configure_deepseek_v4_grouped_mmq,
+    configure_deepseek_v4_batched_mmq,
     register_deepseek_v4_lora,
-    require_complete_deepseek_v4_grouped_mmq,
+    require_complete_deepseek_v4_batched_mmq,
 )
 from test_support import require_grad
 
@@ -131,7 +131,7 @@ def test_q8_0_ordinary_lora_uses_native_base_and_fused_residual() -> None:
     assert layer.base_layer.weight.grad is None
 
 
-def test_fixed_grouped_q8_0_mmq_matches_dense_packed_reference() -> None:
+def test_batched_q8_0_mmq_matches_dense_packed_reference() -> None:
     generator = np.random.default_rng(42)
     logical_weight = generator.standard_normal((8192, 4096), dtype=np.float32)
     packed = torch.from_numpy(
@@ -150,10 +150,10 @@ def test_fixed_grouped_q8_0_mmq_matches_dense_packed_reference() -> None:
         quant_type=gguf.GGMLQuantizationType.Q8_0,
         logical_shape=logical_weight.shape,
     )
-    report = configure_deepseek_v4_grouped_mmq(grouped)
+    report = configure_deepseek_v4_batched_mmq(grouped)
     assert report["enabled"] == 1
     assert report["patched"] == 1
-    again = configure_deepseek_v4_grouped_mmq(grouped)
+    again = configure_deepseek_v4_batched_mmq(grouped)
     assert again["enabled"] == 1
     assert again["patched"] == 0
     assert again["already_patched"] == 1
@@ -228,6 +228,6 @@ def test_grouped_output_lora_is_explicitly_rejected() -> None:
         )
 
 
-def test_grouped_mmq_gate_rejects_incomplete_inventory() -> None:
-    with pytest.raises(RuntimeError, match="incomplete DeepSeek V4 grouped MMQ"):
-        require_complete_deepseek_v4_grouped_mmq({"enabled": 42})
+def test_batched_mmq_gate_rejects_incomplete_inventory() -> None:
+    with pytest.raises(RuntimeError, match="incomplete DeepSeek V4 batched MMQ"):
+        require_complete_deepseek_v4_batched_mmq({"enabled": 42})

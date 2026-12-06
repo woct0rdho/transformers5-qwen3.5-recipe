@@ -324,7 +324,7 @@ def test_packed_expert_execution_returns_fixed_length_group_metadata(
 
 
 @pytest.mark.parametrize("projection", ["pair", "single"])
-def test_fixed_group_layout_is_inert_for_unselected_experts(
+def test_full_group_layout_is_inert_for_unselected_experts(
     reader: gguf.GGUFReader,
     projection: str,
 ) -> None:
@@ -332,13 +332,13 @@ def test_fixed_group_layout_is_inert_for_unselected_experts(
 
     routes, num_experts = 16384, 256
     generator = torch.Generator(device="cuda").manual_seed(1357)
-    # Three selected experts leave 253 empty groups in the fixed layout.
+    # Three selected experts leave 253 empty groups in the full layout.
     expert_indices = (
         torch.randint(0, 3, (routes,), generator=generator, device="cuda").sort().values
     )
     plan = SimpleNamespace(expert_indices=expert_indices)
 
-    fixed_ids, fixed_offsets, fixed_sizes = _prepare_packed_expert_execution(
+    full_ids, full_offsets, full_sizes = _prepare_packed_expert_execution(
         plan, num_experts
     )
     compact_ids, compact_counts = torch.unique_consecutive(
@@ -346,7 +346,7 @@ def test_fixed_group_layout_is_inert_for_unselected_experts(
     )
     compact_sizes = compact_counts.to(torch.int32)
     compact_offsets = compact_sizes.cumsum(0, dtype=torch.int32)
-    assert int(fixed_sizes.numel()) == num_experts
+    assert int(full_sizes.numel()) == num_experts
     assert int(compact_sizes.numel()) == 3
 
     results = {}
@@ -375,7 +375,7 @@ def test_fixed_group_layout_is_inert_for_unselected_experts(
         )
 
     for name, (ids, offsets, sizes) in (
-        ("fixed", (fixed_ids, fixed_offsets, fixed_sizes)),
+        ("full", (full_ids, full_offsets, full_sizes)),
         ("compacted", (compact_ids, compact_offsets, compact_sizes)),
     ):
         leaf = hidden.detach().clone().requires_grad_(True)
@@ -394,8 +394,8 @@ def test_fixed_group_layout_is_inert_for_unselected_experts(
             results[name] = (output, gradient)
 
     assert all(
-        torch.equal(fixed, compacted)
-        for fixed, compacted in zip(results["fixed"], results["compacted"], strict=True)
+        torch.equal(full, compacted)
+        for full, compacted in zip(results["full"], results["compacted"], strict=True)
     )
 
 

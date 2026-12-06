@@ -135,7 +135,7 @@ def main():
         lora_alpha=4,
         use_rslora=False,
     )
-    register_qwen4_exp_adapters(lora_config, model)
+    register_qwen4_exp_adapters(lora_config, model, expert_prior="qwen3.8-learned")
     model = get_peft_model(model, lora_config, autocast_adapter_dtype=False)
 
     apply_qwen4_exp_liger_fused_linear_cross_entropy(model)

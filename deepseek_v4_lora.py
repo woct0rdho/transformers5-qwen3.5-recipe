@@ -3,7 +3,7 @@ from typing import Any
 
 import torch
 from peft import LoraConfig
-from torch_ggml_ops import fixed_grouped_mmq
+from torch_ggml_ops import batched_mmq
 from transformers.integrations.gguf.gguf_quantized_parameter import (
     GgufQuantizedParameter,
 )
@@ -94,7 +94,7 @@ def register_deepseek_v4_lora(lora_config: LoraConfig) -> LoraConfig:
     return lora_config
 
 
-def _deepseek_v4_fixed_grouped_mmq_forward(
+def _deepseek_v4_batched_mmq_forward(
     self: GgufGroupedLinear, input: torch.Tensor
 ) -> torch.Tensor:
     """Run DeepSeek's frozen eight-group Q8_0 output-A projection natively.
@@ -103,12 +103,12 @@ def _deepseek_v4_fixed_grouped_mmq_forward(
     1024]` projection while its packed parameter is a flattened physical
     `[8192, 4352]` payload. Flattening it through `GgufLinear` would lose
     the group boundary and the stock Transformers autograd path materializes
-    the whole logical matrix. The fixed grouped operator owns that layout.
+    the whole logical matrix. The batched operator owns that layout.
     """
 
     original_input_dtype = input.dtype
     if self.compute_dtype != torch.bfloat16:
-        raise RuntimeError("DeepSeek fixed grouped MMQ requires BF16 compute_dtype.")
+        raise RuntimeError("DeepSeek batched MMQ requires BF16 compute_dtype.")
 
     compute_input = input.to(self.compute_dtype)
     compute_input = compute_input.contiguous()
@@ -117,19 +117,24 @@ def _deepseek_v4_fixed_grouped_mmq_forward(
     expected_payload_rows = self.n_groups * group_out_features
     if payload.ndim != 2 or payload.shape[0] != expected_payload_rows:
         raise RuntimeError(
-            "DeepSeek fixed grouped MMQ expects a flattened grouped payload with "
+            "DeepSeek batched MMQ expects a flattened grouped payload with "
             f"{expected_payload_rows} rows, got {tuple(payload.shape)}."
         )
     packed_groups = payload.reshape(self.n_groups, group_out_features, -1)
-    output = fixed_grouped_mmq(compute_input, packed_groups)
+    output = batched_mmq(
+        compute_input,
+        packed_groups,
+        int(self.weight.quant_type),
+        group_out_features,
+    )
     return output.to(original_input_dtype)
 
 
-_GROUPED_MMQ_MARKER = "_patched_deepseek_v4_grouped_mmq"
-EXPECTED_DEEPSEEK_V4_GROUPED_MMQ = 43
+_BATCHED_MMQ_MARKER = "_patched_deepseek_v4_batched_mmq"
+EXPECTED_DEEPSEEK_V4_BATCHED_MMQ = 43
 
 
-def _validate_grouped_mmq(name: str, module: GgufGroupedLinear) -> None:
+def _validate_batched_mmq(name: str, module: GgufGroupedLinear) -> None:
     if not isinstance(module.weight, GgufQuantizedParameter):
         raise TypeError(f"DeepSeek grouped projection {name!r} is not GGUF-quantized.")
     supported = (
@@ -141,25 +146,25 @@ def _validate_grouped_mmq(name: str, module: GgufGroupedLinear) -> None:
     )
     if not supported:
         raise RuntimeError(
-            "DeepSeek grouped projection does not match the fixed eight-group "
+            "DeepSeek grouped projection does not match the batched eight-group "
             f"Q8_0 4096->1024 contract: {name!r}."
         )
 
 
-_GROUPED_MMQ_SPECS = (
+_BATCHED_MMQ_SPECS = (
     ModulePatchSpec(
         module_type=GgufGroupedLinear,
-        forward=_deepseek_v4_fixed_grouped_mmq_forward,
+        forward=_deepseek_v4_batched_mmq_forward,
         handled_key="enabled",
-        validate=_validate_grouped_mmq,
-        marker=_GROUPED_MMQ_MARKER,
+        validate=_validate_batched_mmq,
+        marker=_BATCHED_MMQ_MARKER,
         freeze_weight=False,
     ),
 )
 
 
-def configure_deepseek_v4_grouped_mmq(model: torch.nn.Module) -> dict[str, Any]:
-    """Install the native fixed-grouped Q8_0 path on one model instance.
+def configure_deepseek_v4_batched_mmq(model: torch.nn.Module) -> dict[str, Any]:
+    """Install the native batched Q8_0 path on one model instance.
 
     The modules deliberately remain ordinary frozen `GgufGroupedLinear`
     instances: no PEFT wrapper or grouped `o_a_proj` adapter is created.
@@ -169,18 +174,18 @@ def configure_deepseek_v4_grouped_mmq(model: torch.nn.Module) -> dict[str, Any]:
 
     get_base_model = getattr(model, "get_base_model", None)
     base = get_base_model() if callable(get_base_model) else model
-    report = patch_module_forwards(base, _GROUPED_MMQ_SPECS)
+    report = patch_module_forwards(base, _BATCHED_MMQ_SPECS)
     report["paths"] = sorted(report["handled_by_key"]["enabled"])
     return report
 
 
-def require_complete_deepseek_v4_grouped_mmq(report: dict[str, Any]) -> None:
-    """Fail closed unless every fixed DeepSeek V4 grouped projection was handled."""
+def require_complete_deepseek_v4_batched_mmq(report: dict[str, Any]) -> None:
+    """Fail closed unless every DeepSeek V4 batched projection was handled."""
 
     require_complete_inventory(
         report,
-        {"enabled": EXPECTED_DEEPSEEK_V4_GROUPED_MMQ},
-        subject="DeepSeek V4 grouped MMQ",
+        {"enabled": EXPECTED_DEEPSEEK_V4_BATCHED_MMQ},
+        subject="DeepSeek V4 batched MMQ",
     )
 
 

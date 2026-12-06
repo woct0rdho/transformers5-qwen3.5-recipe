@@ -41,9 +41,9 @@ from deepseek_v4_liger_rmsnorm import (
 from deepseek_v4_lora import (
     DEEPSEEK_V4_TARGET_MODULES_PATTERN,
     audit_deepseek_v4_injection,
-    configure_deepseek_v4_grouped_mmq,
+    configure_deepseek_v4_batched_mmq,
     register_deepseek_v4_lora,
-    require_complete_deepseek_v4_grouped_mmq,
+    require_complete_deepseek_v4_batched_mmq,
 )
 from deepseek_v4_moe_lora import DeepseekV4GgufMoeLora, register_deepseek_v4_moe_lora
 from deepseek_v4_profiler import profile_warmed_training_update
@@ -286,8 +286,8 @@ def main() -> None:
     report["attention"] = configure_deepseek_v4_attention(model)
     require_complete_deepseek_v4_attention(report["attention"])
     report["router"] = configure_fast_moe_ranking(model)
-    report["grouped_mmq"] = configure_deepseek_v4_grouped_mmq(model)
-    require_complete_deepseek_v4_grouped_mmq(report["grouped_mmq"])
+    report["batched_mmq"] = configure_deepseek_v4_batched_mmq(model)
+    require_complete_deepseek_v4_batched_mmq(report["batched_mmq"])
     report["liger_rmsnorm"] = configure_deepseek_v4_liger_rmsnorm(model)
     require_complete_deepseek_v4_liger_rmsnorm(report["liger_rmsnorm"])
     report["liger_mhc"] = configure_deepseek_v4_liger_mhc(model)

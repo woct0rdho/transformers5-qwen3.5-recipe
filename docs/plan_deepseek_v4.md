@@ -300,7 +300,7 @@ Router projections use a normal BF16 `F.linear` (FP32 internal accumulation) who
 ### Packed model execution
 
 - Frozen Q8_0 dense projections use packed MMQ forward and exact packed input-gradient kernels.
-- Grouped output-A uses fixed eight-group Q8_0 MMQ and remains adapter-free.
+- Grouped output-A uses batched eight-group Q8_0 MMQ and remains adapter-free.
 - Routed gate/up uses paired IQ2_XXS grouped MMQ.
 - Routed down uses Q2_K grouped MMQ.
 - Packed execution does not create logical expert matrices, packed transposes, packed gradients, or CPU route metadata.

@@ -29,7 +29,7 @@ from deepseek_v4_liger_mhc import configure_deepseek_v4_liger_mhc
 from deepseek_v4_liger_rmsnorm import configure_deepseek_v4_liger_rmsnorm
 from deepseek_v4_lora import (
     DEEPSEEK_V4_TARGET_MODULES_PATTERN,
-    configure_deepseek_v4_grouped_mmq,
+    configure_deepseek_v4_batched_mmq,
     register_deepseek_v4_lora,
 )
 from deepseek_v4_moe_lora import register_deepseek_v4_moe_lora
@@ -90,7 +90,7 @@ def main():
     model.config.router_aux_loss_coef = 0.0
 
     configure_deepseek_v4_attention(model)
-    configure_deepseek_v4_grouped_mmq(model)
+    configure_deepseek_v4_batched_mmq(model)
     configure_deepseek_v4_liger_mhc(model)
     configure_deepseek_v4_liger_rmsnorm(model)
     configure_fast_moe_ranking(model)

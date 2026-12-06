@@ -294,7 +294,7 @@ Measured on the 10.2 baseline: the warm update went from 10.50 s to 10.21 s with
 
 `configure_compiled_gguf_dequantize()` remains for `in_proj_a` and `in_proj_b`, two `[48, 2560]` frozen projections per layer that are below the granularity of a deployed key, and for the LM head's non-training evaluation path. `fast_lora.packed_mmq_weight` refuses any module that carries an `input_permutation`, which is now nothing in this model.
 
-`ple.key_proj` is the one frozen packed projection that is neither adapter-wrapped nor part of the LM head, so `qwen4_exp_lora.py` installs the native forward on it through `ModulePatchSpec` and fails closed on the inventory, in the same shape as DeepSeek V4's fixed grouped projection. Its input is the n-gram embedding lookup, which is untrainable, so the native path needs the forward only.
+`ple.key_proj` is the one frozen packed projection that is neither adapter-wrapped nor part of the LM head, so `qwen4_exp_lora.py` installs the native forward on it through `ModulePatchSpec` and fails closed on the inventory, in the same shape as DeepSeek V4's batched projection. Its input is the n-gram embedding lookup, which is untrainable, so the native path needs the forward only.
 
 ### PLE table on disk, and the prefetch that pays for it
 

@@ -1,4 +1,15 @@
-"""Canonical fitted expert-route laws and deterministic route-vector banks."""
+"""Canonical fitted expert-route laws and deterministic route-vector banks.
+
+Every learned law is the pooled `v2` fit from `torch-ggml-ops/docs/expert_distribution_prior.md`: one
+support-logit regression, one log-alpha regression on the size term and the support residual, both with
+clipped-t residuals, the rank curve `q_r = min(1, C*(r+shift)^-alpha)`, and one head multiplier.
+
+There is **one parameter set per law and no per-batch, per-layer or per-checkpoint variant**: the only
+size input is `T = physical_batch * sequence_length`, which enters as `x = log(T / 2048)` and nowhere
+else. B1, B4 and B16 are three evaluation points of the same function, never three fits. The 256-expert
+laws (Qwen, Qwen4-35B-A3B, DeepSeek) and the 512-expert law (Qwen3.8) differ only in `experts`/`top_k`
+and in the one calibration noted at the Qwen3.8 entry.
+"""
 
 import hashlib
 import math
@@ -17,6 +28,7 @@ HASH_SEED_OFFSET = 31_000
 class ExpertPrior(str, Enum):
     QwenLearned = "qwen-learned"
     Qwen38Learned = "qwen3.8-learned"
+    Qwen4_35bLearned = "qwen4-35b-learned"
     DeepSeekLearned = "deepseek-learned"
     DeepSeekHash = "deepseek-hash"
 
@@ -74,19 +86,39 @@ QWEN38_LEARNED = LearnedLaw(
     (0.7076361999, 0.9702739281),
     (0.7505135414, -0.0229817472, -0.2302367069),
     Residual(7.4647474580, 0.0130546014, 0.4915605168, -1.4935692978, 1.9212931553),
+    # The one dispersion-calibrated law: scale and clip are the fitted values times 0.6.
     Residual(8469463127.5627, 0.0002737558, 0.0870558989, -0.2081819082, 0.2166008918),
     experts=512,
+)
+QWEN4_35B_LEARNED = LearnedLaw(
+    8,
+    15.4902420915,
+    1.0606941847,
+    (0.5731764226, 0.5661429970),
+    (1.0193360081, -0.0227997873, -0.2143646031),
+    Residual(
+        1069202902347.8667, -0.0027498560, 0.5927727071, -1.0075925049, 1.6798367861
+    ),
+    Residual(10.8962183391, 0.0039092932, 0.1077338437, -0.3351380452, 0.2866458983),
 )
 LEARNED_LAWS = {
     ExpertPrior.QwenLearned: QWEN_LEARNED,
     ExpertPrior.Qwen38Learned: QWEN38_LEARNED,
+    ExpertPrior.Qwen4_35bLearned: QWEN4_35B_LEARNED,
     ExpertPrior.DeepSeekLearned: DEEPSEEK_LEARNED,
 }
 LEARNED_FAMILIES = {
     ExpertPrior.QwenLearned: "qwen",
     ExpertPrior.Qwen38Learned: "qwen3.8",
+    ExpertPrior.Qwen4_35bLearned: "qwen4-35b",
     ExpertPrior.DeepSeekLearned: "deepseek",
 }
+# One learned law per routed family, derived from the map above. The family is declared by the workload.
+# Nothing infers it from a matrix key or a quantization type.
+LEARNED_PRIOR_FOR_FAMILY = {
+    family: prior.value for prior, family in LEARNED_FAMILIES.items()
+}
+PRIOR_FAMILIES = {**LEARNED_FAMILIES, ExpertPrior.DeepSeekHash: "deepseek"}
 HASH_COEFFICIENTS = {
     "mu_rho": 0.076568603515625,
     "kappa_rho": 111.40091020461985,
@@ -143,7 +175,7 @@ def expert_prior_metadata(value: str | ExpertPrior) -> dict[str, object]:
     if prior is ExpertPrior.DeepSeekHash:
         return {
             "law": prior.value,
-            "family": "deepseek",
+            "family": PRIOR_FAMILIES[prior],
             "router_kind": "hash",
             "top_k": 6,
             "experts": EXPERTS,
@@ -162,7 +194,7 @@ def expert_prior_metadata(value: str | ExpertPrior) -> dict[str, object]:
 
     return {
         "law": prior.value,
-        "family": LEARNED_FAMILIES[prior],
+        "family": PRIOR_FAMILIES[prior],
         "router_kind": "learned",
         "top_k": law.top_k,
         "experts": law.experts,

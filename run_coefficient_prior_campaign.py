@@ -98,15 +98,21 @@ ROWS = {
     "qwen": {1: 16384, 4: 65536, 16: 262144},
     "qwen3.8": {1: 20480, 4: 81920, 16: 327680},
 }
+# Qwen4-35B-A3B is geometry-identical to Qwen3.6-35B-A3B, so it reuses the shape
+# inventory and the routed row counts under its own fitted law.
+FAMILIES["qwen4-35b"] = FAMILIES["qwen"]
+ROWS["qwen4-35b"] = ROWS["qwen"]
 PRIOR_FAMILIES = {
     "qwen-learned": "qwen",
     "qwen3.8-learned": "qwen3.8",
+    "qwen4-35b-learned": "qwen4-35b",
     "deepseek-learned": "deepseek",
     "deepseek-hash": "deepseek",
 }
 EXPERT_PRIORS = (
     "qwen-learned",
     "qwen3.8-learned",
+    "qwen4-35b-learned",
     "deepseek-learned",
     "deepseek-hash",
 )

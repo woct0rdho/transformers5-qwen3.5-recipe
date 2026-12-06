@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import triton
 from aiter.ops.triton.gemm.grouped.gmm import gmm, ptgmm
 
 from aiter_benchmark_protocol import AdaptiveTimingPolicy, adaptive_pair_timings
@@ -127,10 +128,17 @@ FAMILIES = {
     },
 }
 
+# Qwen4-35B-A3B shares Qwen3.6-35B-A3B's routed geometry exactly (256 experts,
+# top-8, hidden 2048, expert intermediate 512, rank 4), so its target inventory is the
+# same shape tuples under its own fitted law. Its fused gate-up factor writes
+# 2 * 512 = 1024 columns, which is why the LoRA targets are Qwen's.
+FAMILIES["qwen4-35b"] = dict(FAMILIES["qwen"])
+
 # One learned or hash law per routed family. The expert count comes from the law.
 FAMILY_PRIORS = {
     "qwen": ExpertPrior.QwenLearned.value,
     "qwen3.8": ExpertPrior.Qwen38Learned.value,
+    "qwen4-35b": ExpertPrior.Qwen4_35bLearned.value,
     "deepseek": ExpertPrior.DeepSeekLearned.value,
 }
 PRIOR_FAMILIES = {prior: family for family, prior in FAMILY_PRIORS.items()}
@@ -257,10 +265,39 @@ def config_values(
     return list(dict.fromkeys(values))
 
 
+def shared_memory_budget() -> int:
+    """The per-program shared memory limit of the device, in bytes."""
+
+    return int(
+        triton.runtime.driver.active.utils.get_device_properties(0)["max_shared_mem"]
+    )
+
+
+def exceeds_shared_memory(config: dict[str, int], itemsize: int = 2) -> bool:
+    """Whether the GMM pipeline stages cannot fit one program's shared memory.
+
+    A stage holds the lhs and rhs tiles of the K loop. `num_stages` 1 does not
+    double-buffer, so it needs the larger of the two tiles and not their sum. This
+    estimate is calibrated on the GMM kernel: PTGMM's allocation does not follow it
+    (a deployed PTGMM config with `BLOCK_SIZE_N` 512 and three stages runs in 64 KiB),
+    so the gate is not applied to PTGMM.
+    """
+
+    lhs_tile = config["BLOCK_SIZE_M"] * config["BLOCK_SIZE_K"] * itemsize
+    rhs_tile = config["BLOCK_SIZE_K"] * config["BLOCK_SIZE_N"] * itemsize
+    stages = config["num_stages"]
+    required = (
+        max(lhs_tile, rhs_tile) if stages <= 1 else (stages - 1) * (lhs_tile + rhs_tile)
+    )
+    return required > shared_memory_budget()
+
+
 def valid_config(op: str, config: dict[str, int]) -> bool:
     if config["BLOCK_SIZE_K"] * config["BLOCK_SIZE_N"] > 65536:
         return False
-    return not (op == "gmm" and config["BLOCK_SIZE_M"] * config["BLOCK_SIZE_N"] > 65536)
+    if op == "gmm" and config["BLOCK_SIZE_M"] * config["BLOCK_SIZE_N"] > 65536:
+        return False
+    return op != "gmm" or not exceeds_shared_memory(config)
 
 
 def build_case(
@@ -312,28 +349,36 @@ def benchmark_pair(
     warmup: int,
     launches_per_sample: int,
 ) -> dict[str, Any]:
-    if not valid_config(case.op, candidate):
+    if candidate != baseline and not valid_config(case.op, candidate):
         return {"status": "pruned", "score_ms": math.inf}
-    timing, adaptive = adaptive_pair_timings(
-        {
-            "baseline": lambda: case.launch(baseline),
-            "candidate": lambda: case.launch(candidate),
-        },
-        policy=policy,
-        warmup=warmup,
-        launches_per_sample=launches_per_sample,
-        flops=2 * case.lhs.shape[0] * case.rhs.shape[-1] * case.lhs.shape[1],
-        select_sample=case.select_sample,
-        sample_capacity=len(case.routes),
-    )
+    try:
+        timing, adaptive = adaptive_pair_timings(
+            {
+                "baseline": lambda: case.launch(baseline),
+                "candidate": lambda: case.launch(candidate),
+            },
+            policy=policy,
+            warmup=warmup,
+            launches_per_sample=launches_per_sample,
+            flops=2 * case.lhs.shape[0] * case.rhs.shape[-1] * case.lhs.shape[1],
+            select_sample=case.select_sample,
+            sample_capacity=len(case.routes),
+        )
+    except Exception as error:  # noqa: BLE001 A launch failure rejects only this candidate.
+        return {"status": "launch_error", "score_ms": math.inf, "error": repr(error)}
     log_speedup = float(timing["baseline"]["median_log_ms"]) - float(
         timing["candidate"]["median_log_ms"]
     )
+    # `adaptive_pair_timings` orders its pair as (baseline, candidate), so its round
+    # bounds are candidate/baseline. Report them the way `speedup` is reported, as
+    # baseline/candidate, so a bound above 1 always means the candidate is faster.
+    last_round = adaptive["rounds"][-1]
     return {
         "status": "ok",
         "score_ms": math.exp(float(timing["candidate"]["median_log_ms"])),
         "speedup": math.exp(log_speedup),
-        "ci_low_speedup": float(adaptive["rounds"][-1]["ci_low_speedup"]),
+        "ci_low_speedup": 1.0 / float(last_round["ci_high_speedup"]),
+        "ci_high_speedup": 1.0 / float(last_round["ci_low_speedup"]),
         "timing": timing,
         "adaptive": adaptive,
     }
@@ -441,12 +486,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     route_seed = route_bank[0].profile.seed
     if args.op == "gmm":
         target = (args.k, args.n, args.trans)
-        current = gmm_config(rows, args.k, args.n, args.trans, args.expert_prior)
+        current = (
+            parse_seed_config(args.seed_config)
+            if args.seed_config is not None
+            else gmm_config(rows, args.k, args.n, args.trans, args.expert_prior)
+        )
     else:
         target = (args.k, args.n)
-        current = ptgmm_config(rows, args.k, args.n, args.expert_prior)
-    if args.seed_config is not None:
-        current = parse_seed_config(args.seed_config)
+        current = (
+            parse_seed_config(args.seed_config)
+            if args.seed_config is not None
+            else ptgmm_config(rows, args.k, args.n, args.expert_prior)
+        )
     target_kind = args.target_kind or target_kind_for(family, args.op, target)
     if target not in FAMILIES[family][f"{args.op}_{target_kind}"]:
         raise ValueError(f"unknown {args.op} {target_kind} target {target}")

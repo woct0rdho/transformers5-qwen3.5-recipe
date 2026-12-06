@@ -29,7 +29,6 @@ from fast_moe_lora import (
 )
 
 QWEN4_EXP_EXPERTS_IMPLEMENTATION = "qwen4_exp_gguf_mmq_aiter_lora"
-QWEN4_EXP_EXPERT_PRIOR = "qwen3.8-learned"
 _GGUF_EXPERTS_TYPE = cast(type[Any], GgufExperts)
 
 
@@ -83,8 +82,16 @@ def qwen4_exp_gguf_mmq_aiter_lora_forward(
 def register_qwen4_exp_moe_lora(
     lora_config: LoraConfig,
     model: torch.nn.Module,
+    *,
+    expert_prior: str,
 ) -> LoraConfig:
-    """Register the grouped-MMQ expert backend and bind the Qwen3.8 route prior."""
+    """Register the grouped-MMQ expert backend and bind one routed law.
+
+    The law is declared by the checkpoint's owner, never inferred: Qwen3.8-Flash-Next passes
+    `qwen3.8-learned` and Qwen4-35B-A3B passes `qwen4-35b-learned`. Both are 256- or 512-expert
+    top-k laws of `expert_distribution_prior.py`, and the prior selects the exact-target GMM and PTGMM
+    entries of `moe_gmm_configs.py`.
+    """
 
     register = getattr(lora_config, "_register_custom_module", None)
     if register is None:
@@ -111,6 +118,6 @@ def register_qwen4_exp_moe_lora(
     # The prior selects the exact-target GMM and PTGMM entries of moe_gmm_configs.py.
     for module in model.modules():
         if isinstance(module, _GGUF_EXPERTS_TYPE):
-            module.__dict__["_aiter_expert_prior"] = QWEN4_EXP_EXPERT_PRIOR
+            module.__dict__["_aiter_expert_prior"] = expert_prior
     register({GgufExperts: Qwen4ExpGgufMoeLora})
     return lora_config

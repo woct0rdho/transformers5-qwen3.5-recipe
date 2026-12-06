@@ -1313,7 +1313,7 @@ def main() -> None:
     )
 
     def inject_adapters():
-        register_qwen4_exp_adapters(lora_config, model)
+        register_qwen4_exp_adapters(lora_config, model, expert_prior="qwen3.8-learned")
         return get_peft_model(model, lora_config, autocast_adapter_dtype=False)
 
     model = run_phase(report["timeline"], "adapter_injection", inject_adapters)
