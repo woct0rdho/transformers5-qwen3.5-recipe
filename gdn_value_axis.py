@@ -1,18 +1,8 @@
-"""The GDN value-head axis in both of the layouts it appears in.
+"""The GDN value-head axis in both layouts it appears in: llama.cpp's tiled order and transformers' grouped order.
 
-llama.cpp keeps the value heads of the gated delta net in tiled order - value heads outer,
-key heads inner - because that is what its key-to-value broadcast (`ggml_repeat_4d`) and its
-output projection consume. Transformers' convention, and the layout `convert_hf_to_gguf.py`
-starts from, is grouped order: the value heads of one key head are contiguous.
-
-`gdn_tiled_value_heads` makes training keep the file's tiled order end to end, which is what
-lets the packed base weights run without a per-call input gather. The consequence is that
-every adapter factor on the value axis is stored tiled as well, so a checkpoint boundary that
-wants transformers' layout has to permute them (`gdn_stock_checkpoints`).
-
-This module owns the geometry of that axis and the two permutations, so the training-side
-boundary and the offline checkpoint converter share exactly one definition. It imports neither
-peft nor transformers.
+`gdn_tiled_value_heads` makes training keep the file's tiled order end to end, and `gdn_stock_checkpoints`
+permutes adapter factors back at the checkpoint boundary. This module owns the geometry of the axis and
+the two permutations, so both sides share one definition. It imports neither peft nor transformers.
 """
 
 from dataclasses import dataclass

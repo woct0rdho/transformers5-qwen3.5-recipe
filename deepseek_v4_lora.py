@@ -113,7 +113,9 @@ def _deepseek_v4_batched_mmq_forward(
     compute_input = input.to(self.compute_dtype)
     compute_input = compute_input.contiguous()
     group_out_features = self.out_features // self.n_groups
-    payload = self.weight.as_subclass(torch.Tensor)
+    weight = self.weight
+    assert isinstance(weight, GgufQuantizedParameter)
+    payload = weight.as_subclass(torch.Tensor)
     expected_payload_rows = self.n_groups * group_out_features
     if payload.ndim != 2 or payload.shape[0] != expected_payload_rows:
         raise RuntimeError(
@@ -124,7 +126,7 @@ def _deepseek_v4_batched_mmq_forward(
     output = batched_mmq(
         compute_input,
         packed_groups,
-        int(self.weight.quant_type),
+        int(weight.quant_type),
         group_out_features,
     )
     return output.to(original_input_dtype)

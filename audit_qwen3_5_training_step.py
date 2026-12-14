@@ -30,14 +30,16 @@ from attention_aiter_tuning import configure_qwen35_flash_attention_2
 from fast_lora import FastGgufLoraLinear, FastLoraLinear, register_fast_lora
 from fast_moe_lora import FastGgufMoeLora, register_fast_moe_lora
 from fast_moe_ranking import configure_fast_moe_ranking
-from fla_tuning import configure_qwen35_fla
-from gdn_bwd_dhu import install as install_gdn_bwd_dhu
-from gdn_bwd_dqkwg import install as install_gdn_bwd_dqkwg
+from gdn_core import checkpoint_context_fn
+from gdn_fused_prep import (
+    configure_fused_preparation,
+    count_gdn_layers,
+    require_fused_preparation,
+)
 from gdn_tiled_value_heads import (
     configure_tiled_value_heads,
     require_tiled_value_heads,
 )
-from gdn_wu_recompute import install as install_gdn_wu_recompute
 from gguf_dequant_compile import configure_compiled_gguf_dequantize
 from gguf_liger_loss import apply_gguf_liger_fused_linear_cross_entropy
 from qwen3_5_fused_norms import (
@@ -111,6 +113,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--moe-weight-decay", type=float, default=1e-3)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
+    parser.add_argument(
+        "--fused-preparation",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="install the head-major GatedDeltaNet layer and gate its inventory",
+    )
     parser.add_argument("--row-start", type=int, default=0)
     parser.add_argument("--seed", type=int, default=19_260_817)
     return parser.parse_args()
@@ -304,11 +312,7 @@ def main() -> None:
     report["static_configuration"] = {
         "compiled_gguf_dequant": configure_compiled_gguf_dequantize(),
         "tiled_value_heads": configure_tiled_value_heads(),
-        "gdn_bwd_dhu": install_gdn_bwd_dhu(),
-        "gdn_bwd_dqkwg": install_gdn_bwd_dqkwg(),
-        "gdn_wu_recompute": install_gdn_wu_recompute(),
         "flash_attention": configure_qwen35_flash_attention_2(),
-        "fla_cache_entries": configure_qwen35_fla(),
     }
 
     def load_model():
@@ -356,6 +360,12 @@ def main() -> None:
         return wrapped
 
     model = run_phase(report["timeline"], "adapter_injection", inject_adapters)
+    if args.fused_preparation:
+        report["fused_preparation"] = configure_fused_preparation(model)
+        require_fused_preparation(
+            report["fused_preparation"], expected_gdn_layers=count_gdn_layers(model)
+        )
+        persist()
     report["injection_audit"] = audit_adapter_injection(model)
     initial_b = [
         torch.count_nonzero(parameter.detach())
@@ -370,7 +380,10 @@ def main() -> None:
     if bool(torch.any(initial_b_nonzero).item()):
         raise RuntimeError("LoRA-B factors must be zero-initialized")
     model.gradient_checkpointing_enable(
-        gradient_checkpointing_kwargs={"use_reentrant": False}
+        gradient_checkpointing_kwargs={
+            "use_reentrant": False,
+            "context_fn": checkpoint_context_fn,
+        }
     )
     model.enable_input_require_grads()
     model.train()

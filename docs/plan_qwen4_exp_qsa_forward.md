@@ -138,3 +138,19 @@ Two correctness details that the padded tests caught: the key and value loads mu
 One discrepancy has to be settled on the model rather than in this benchmark: the step attribution assigns 174.4 ms of forward self time to this category for the twelve layers, 14.5 ms per layer, while the direct measurement of masked SDPA at the same shapes is 32.1 ms per layer at batch 1. Until that gap is explained, the end-to-end gain has to be measured, not derived.
 
 Remaining work: the backward, which is why the forward emits FP32 LSE. At batch 1 the forward family is 174.4 ms of forward self time and 172.2 ms again in checkpoint recomputation, and the backward is 1140.6 ms, so the backward is where most of the remaining value sits. Wiring into the model waits for it.
+
+## The kernel was not in the loop, and the indexer short circuit was built on the wrong contract
+
+Both were found by running `audit_qwen4_exp_training_step.py` to green for the first time in this environment, and both are fixed.
+
+`_key_end_from_mask` accepted only a dense `[batch, 1, query, key]` mask, and the model hands the indexed-attention layer the cumulative-count compression mask that `create_compression_mask` builds, `[batch, sequence + 1]` int64. `_qwen4_qsa_forward_serves` therefore returned False on every real call and the patched forward fell back to the module's own SDPA path, so the twelve layers the kernel exists for were running the reference. Probing one training forward showed the mask shape and the verdict directly: `{'shape': [1, 2049], 'dtype': 'torch.int64', 'serves': False}` on all twelve.
+
+The fix reads the per-sample bound from the counts' last entry, which is the same bound the dense form carried in its last row, and keeps the dense form for the tests that build one. With it the kernel runs and one step's loss moves from 4.7602 to 3.4904, against the 3.4838 the earlier rounds recorded, which is the check that the reference was the wrong answer and not the kernel.
+
+The audit's `qsa_attention_equivalence` phase could never have caught this, because it hand-built a dense mask and passed it straight to the module, bypassing the model's mask build. It now builds the compression mask the model builds and feeds the same tensor to both paths. on the qwen3.8 checkpoint the kernel agrees with the module's SDPA path at `rmse = 1.1e-4` and `cosine = 1.0` for both the fully visible and the right-padded case.
+
+The indexer short circuit, since deleted with the rest of the fallbacks, assumed the module's forward returns a mask. It returns top-k indices, and the attention scatters them into a mask with `build_selection_mask`, so a mask returned in their place marks the first key visible for every query: `build_selection_mask` clamps a bool mask to `0/1` and scatters a one into slot zero of every row. Its audit phase had the matching error, comparing the reference's output against its input mask, and neither had ever run.
+
+The phase now proves the premise instead, which is what licenses the skip: it builds the model's own compression mask, runs the reference indexer, scatters its indices, and checks that the selected set is exactly the causal-minus-padding set, on both cases. That phase is now the only thing that survives from the short circuit: the patch itself, its sentinel and its coupling guard are deleted, because the attention patch replaces the whole module forward and never calls the indexer at all. What the audit keeps is the premise - the reference selection is exactly the causal-minus-padding set, on both a fully visible and a right-padded case - which is what licenses the dense kernels.
+
+The single-path rewrite then removed the short circuit altogether, along with the `kwargs` defect it carried: the attention patch replaces the whole module forward, so the indexer is never called. What survives is the premise check in the audit, which is the part that licenses the dense kernels.

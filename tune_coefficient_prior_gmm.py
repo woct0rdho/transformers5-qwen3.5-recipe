@@ -544,14 +544,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     baseline = dict(current)
     # The fastest configuration measured so far and its screen score. The probe uses the
     # configuration as its reference and never the score.
-    best_config = dict(baseline)
-    best_score = math.inf
+    best: dict[str, Any] = {"config": dict(baseline), "score": math.inf}
 
     def key(config: dict[str, int]) -> tuple[tuple[str, int], ...]:
         return tuple(sorted(config.items()))
 
     def evaluate(config: dict[str, int]) -> float:
-        nonlocal best_config, best_score
         config = dict(config)
         config_key = key(config)
         if config_key not in evaluated:
@@ -559,14 +557,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             if (
                 probe_policy is not None
                 and config_key != key(baseline)
-                and config_key != key(best_config)
+                and config_key != key(best["config"])
             ):
                 # Staged probe: one short paired comparison against the fastest config known so
                 # far, under its own timing policy. It removes the catastrophically slow tail and
                 # is never pooled with the screen or final timings.
                 probe = benchmark_pair(
                     launch_case,
-                    best_config,
+                    best["config"],
                     config,
                     probe_policy,
                     args.warmup,
@@ -599,13 +597,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 evaluated[config_key]["probe"] = probe
             print(json.dumps(evaluated[config_key], sort_keys=True), flush=True)
             score = float(evaluated[config_key]["score_ms"])
-            if score < best_score:
-                best_config = config
-                best_score = score
+            if score < best["score"]:
+                best["config"] = config
+                best["score"] = score
         return float(evaluated[config_key]["score_ms"])
 
     evaluate(baseline)
-    best_score = evaluated[key(baseline)]["score_ms"]
+    best["score"] = evaluated[key(baseline)]["score_ms"]
     rounds = []
     for round_index in range(args.rounds):
         round_start = dict(current)

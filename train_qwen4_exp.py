@@ -24,12 +24,10 @@ from transformers import (
 
 from bf16_adapter_trainer import BF16AdapterTrainer
 from fast_moe_ranking import configure_fast_moe_ranking
-from fla_tuning import configure_qwen4_exp_fla
-from gdn_bwd_dhu import install as install_gdn_bwd_dhu
-from gdn_bwd_dqkwg import install as install_gdn_bwd_dqkwg
+from gdn_core import checkpoint_context_fn
+from gdn_fused_prep import configure_fused_preparation
 from gdn_stock_checkpoints import configure_stock_checkpoint_layout
 from gdn_tiled_value_heads import configure_tiled_value_heads
-from gdn_wu_recompute import install as install_gdn_wu_recompute
 from gguf_dequant_compile import configure_compiled_gguf_dequantize
 from ple_disk_residency import (
     configure_ple_disk_residency,
@@ -38,7 +36,6 @@ from ple_disk_residency import (
 )
 from qwen4_exp_attention import configure_qwen4_exp_qsa_attention
 from qwen4_exp_fused_norms import configure_qwen4_exp_fused_norms
-from qwen4_exp_indexer import configure_qwen4_exp_indexer_fast_path
 from qwen4_exp_liger_hc import configure_qwen4_exp_hc_norm
 from qwen4_exp_liger_loss import apply_qwen4_exp_liger_fused_linear_cross_entropy
 from qwen4_exp_lora import (
@@ -76,12 +73,9 @@ def main():
     set_seed(random_seed)
 
     configure_compiled_gguf_dequantize()
-    configure_qwen4_exp_fla()
     configure_stock_checkpoint_layout()
     configure_tiled_value_heads()
-    install_gdn_bwd_dhu()
-    install_gdn_bwd_dqkwg()
-    install_gdn_wu_recompute()
+
     # Off by default: this machine has room for the table, and keeping it resident is faster. Set
     # QWEN4_PLE_ON_DISK=1 to keep the 26.82 GiB payload in the file and gather its rows per forward.
     configure_ple_disk_residency(
@@ -125,7 +119,6 @@ def main():
     configure_qwen4_exp_frozen_mmq(model)
     configure_qwen4_exp_fused_norms(model)
     configure_qwen4_exp_hc_norm(model)
-    configure_qwen4_exp_indexer_fast_path(model)
     configure_qwen4_exp_qsa_attention(model)
 
     lora_config = LoraConfig(
@@ -139,6 +132,7 @@ def main():
     model = get_peft_model(model, lora_config, autocast_adapter_dtype=False)
 
     apply_qwen4_exp_liger_fused_linear_cross_entropy(model)
+    configure_fused_preparation(model)
 
     model.print_trainable_parameters()
 
@@ -163,7 +157,10 @@ def main():
         bf16=True,
         optim="adamw_torch",  # replaced by AdamW8bitSR in BF16AdapterTrainer
         gradient_checkpointing=True,
-        gradient_checkpointing_kwargs={"use_reentrant": False},
+        gradient_checkpointing_kwargs={
+            "use_reentrant": False,
+            "context_fn": checkpoint_context_fn,
+        },
         remove_unused_columns=False,
         report_to="wandb",
         seed=random_seed,

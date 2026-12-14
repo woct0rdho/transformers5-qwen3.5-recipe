@@ -8,11 +8,10 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
     Qwen3_5MoeRMSNormGated,
 )
 
+from gdn_core import rms_norm_gated_head_major
 from module_patching import PATCH_MARKER
 from qwen3_5_fused_norms import (
-    EXPECTED_GATED_RMSNORMS,
     EXPECTED_RMSNORMS,
-    _fla_gated_rmsnorm_forward,
     _liger_rmsnorm_forward,
     configure_qwen35_fused_norms,
     require_complete_qwen35_fused_norms,
@@ -55,13 +54,10 @@ class _GatedNormToy(torch.nn.Module):
 
 
 class _InventoryToy(torch.nn.Module):
-    def __init__(self, rmsnorms: int, gated: int, width: int = 8) -> None:
+    def __init__(self, rmsnorms: int, width: int = 8) -> None:
         super().__init__()
         self.layers = torch.nn.ModuleList(
             [Qwen3_5MoeRMSNorm(width, eps=1e-6) for _ in range(rmsnorms)]
-        )
-        self.gated = torch.nn.ModuleList(
-            [Qwen3_5MoeRMSNormGated(width, eps=1e-6) for _ in range(gated)]
         )
         self.untouched = torch.nn.LayerNorm(width)
 
@@ -78,7 +74,6 @@ def test_liger_rmsnorm_matches_eager_reference(width: int) -> None:
 
     report = configure_qwen35_fused_norms(candidate)
     assert report["rmsnorms"] == 1
-    assert report["gated_rmsnorms"] == 0
     assert _patched_forward(candidate.norm) is _liger_rmsnorm_forward
 
     reference_input = torch.randn(
@@ -110,21 +105,15 @@ def test_liger_rmsnorm_matches_eager_reference(width: int) -> None:
     assert reference.norm.weight.grad is None
 
 
-def test_fla_gated_rmsnorm_matches_eager_reference() -> None:
+def test_gated_rmsnorm_kernel_matches_the_module_reference() -> None:
+    """The gated norm the layer runs, against the module's own silu expression."""
+
     head_dim = 128
     generator = torch.Generator(device="cuda").manual_seed(2718)
-    reference = _GatedNormToy(head_dim).cuda().to(torch.bfloat16)
-    candidate = _GatedNormToy(head_dim).cuda().to(torch.bfloat16)
-    _randomize(reference.linear_attn.norm.weight, generator)
-    candidate.load_state_dict(reference.state_dict())
-    reference.requires_grad_(False)
-    candidate.requires_grad_(False)
-
-    report = configure_qwen35_fused_norms(candidate)
-    assert report["gated_rmsnorms"] == 1
-    assert report["rmsnorms"] == 0
-    norm = candidate.linear_attn.norm
-    assert _patched_forward(norm) is _fla_gated_rmsnorm_forward
+    module = _GatedNormToy(head_dim).cuda().to(torch.bfloat16)
+    _randomize(module.linear_attn.norm.weight, generator)
+    module.requires_grad_(False)
+    norm = module.linear_attn.norm
 
     reference_input = torch.randn(
         512, head_dim, generator=generator, device="cuda", dtype=torch.bfloat16
@@ -138,70 +127,53 @@ def test_fla_gated_rmsnorm_matches_eager_reference() -> None:
         512, head_dim, generator=generator, device="cuda", dtype=torch.bfloat16
     )
 
-    reference_output = reference.linear_attn.norm(reference_input, reference_gate)
-    candidate_output = candidate.linear_attn.norm(candidate_input, candidate_gate)
+    reference_output = norm(reference_input, reference_gate)
+    candidate_output = rms_norm_gated_head_major(
+        candidate_input.reshape(1, 1, 512, head_dim),
+        candidate_gate.reshape(1, 512, 1, head_dim),
+        norm.weight,
+        eps=float(norm.variance_epsilon),
+        activation=str(norm.activation),
+    ).reshape(512, head_dim)
     reference_output.backward(grad_output)
     candidate_output.backward(grad_output)
 
-    assert_close_mixed_precision(
-        candidate_output,
-        reference_output,
-        minimum_cosine=_MIN_COSINE,
-        maximum_relative_rmse=_MAX_RELATIVE_RMSE,
-    )
-    assert_close_mixed_precision(
-        require_grad(candidate_input),
-        require_grad(reference_input),
-        minimum_cosine=_MIN_COSINE,
-        maximum_relative_rmse=_MAX_RELATIVE_RMSE,
-    )
-    assert_close_mixed_precision(
-        require_grad(candidate_gate),
-        require_grad(reference_gate),
-        minimum_cosine=_MIN_COSINE,
-        maximum_relative_rmse=_MAX_RELATIVE_RMSE,
-    )
+    for candidate, want in (
+        (candidate_output, reference_output),
+        (require_grad(candidate_input), require_grad(reference_input)),
+        (require_grad(candidate_gate), require_grad(reference_gate)),
+    ):
+        assert_close_mixed_precision(
+            candidate,
+            want,
+            minimum_cosine=_MIN_COSINE,
+            maximum_relative_rmse=_MAX_RELATIVE_RMSE,
+        )
     assert norm.weight.grad is None
-    assert reference.linear_attn.norm.weight.grad is None
 
 
 def test_patched_full_inventory_is_required_and_idempotent() -> None:
-    model = _InventoryToy(EXPECTED_RMSNORMS, EXPECTED_GATED_RMSNORMS).cuda()
+    model = _InventoryToy(EXPECTED_RMSNORMS).cuda()
     report = configure_qwen35_fused_norms(model)
     require_complete_qwen35_fused_norms(report)
-    assert report["patched"] == EXPECTED_RMSNORMS + EXPECTED_GATED_RMSNORMS
+    assert report["patched"] == EXPECTED_RMSNORMS
     assert report["already_patched"] == 0
     assert not getattr(model.untouched, PATCH_MARKER, False)
 
     again = configure_qwen35_fused_norms(model)
     require_complete_qwen35_fused_norms(again)
     assert again["patched"] == 0
-    assert again["already_patched"] == EXPECTED_RMSNORMS + EXPECTED_GATED_RMSNORMS
+    assert again["already_patched"] == EXPECTED_RMSNORMS
 
 
 def test_incomplete_inventory_is_rejected() -> None:
-    model = _InventoryToy(EXPECTED_RMSNORMS - 1, EXPECTED_GATED_RMSNORMS).cuda()
+    model = _InventoryToy(EXPECTED_RMSNORMS - 1).cuda()
     report = configure_qwen35_fused_norms(model)
     with pytest.raises(RuntimeError, match="incomplete Qwen3.5 fused norm"):
         require_complete_qwen35_fused_norms(report)
-
-
-def test_unsupported_activation_is_rejected() -> None:
-    model = _GatedNormToy(128).cuda().to(torch.bfloat16)
-    model.linear_attn.norm.activation = "gelu"
-    with pytest.raises(RuntimeError, match="unsupported activation"):
-        configure_qwen35_fused_norms(model)
 
 
 def test_cpu_norm_is_rejected() -> None:
     model = _PlainNormToy(64)
     with pytest.raises(RuntimeError, match="requires a CUDA/ROCm weight"):
         configure_qwen35_fused_norms(model)
-
-
-def test_gated_norm_requires_its_gate() -> None:
-    model = _GatedNormToy(128).cuda().to(torch.bfloat16)
-    configure_qwen35_fused_norms(model)
-    hidden = torch.randn(8, 128, device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(RuntimeError, match="requires its gate tensor"):
-        model.linear_attn.norm(hidden)

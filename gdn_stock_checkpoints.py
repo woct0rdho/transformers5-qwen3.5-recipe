@@ -1,23 +1,10 @@
-"""Write stock-layout adapter checkpoints while training in llama.cpp's value-head order.
+"""Write stock-layout adapter checkpoints while training in llama.cpp's tiled value-head order.
 
-`gdn_tiled_value_heads` makes the training model carry the GGUF file's tiled GDN value-head
-order end to end, which is what lets the packed base weights run without a per-call input
-gather. The price is that every adapter factor on that axis (`in_proj_qkv` value rows,
-`in_proj_z` rows, `out_proj` columns) is stored tiled, and `convert_lora_to_gguf.py` - which
-assumes transformers' grouped order - would permute it a second time.
-
-This module owns the checkpoint boundary instead of the training step. Saved checkpoints always
-carry transformers' grouped order, whatever the model does in memory:
-- `get_peft_model_state_dict` is wrapped so saved factors are permuted back to grouped order.
-- `set_peft_model_state_dict` permutes them into the tiled layout again, which is the path
-  `resume_from_checkpoint` and `PeftModel.from_pretrained` take.
-- `saving_optimizer_state` / `loading_optimizer_state` do the same for `optimizer.pt`, whose
-  8-bit states are relabelled exactly when the permutation moves whole quantization blocks and
-  decoded/re-encoded when it does not (the `out_proj` columns, whose 128-element heads straddle
-  the 256-element blocks).
-
-A resume therefore assumes the adapter on disk is in the stock layout, like every adapter
-transformers or peft produces.
+Saved checkpoints always carry transformers' grouped order, whatever the model does in memory:
+`get_peft_model_state_dict` permutes saved factors back, `set_peft_model_state_dict` permutes them into
+the tiled layout again for `resume_from_checkpoint` and `PeftModel.from_pretrained`, and the optimizer
+state hooks do the same for `optimizer.pt`, whose 8-bit states are relabelled only when the permutation
+moves whole quantization blocks. A resume therefore assumes the adapter on disk is in the stock layout.
 """
 
 import logging
@@ -25,7 +12,11 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
 
+import bitsandbytes.functional as bnb_functional
+import peft
 import torch
+from peft import peft_model
+from peft.utils import save_and_load
 
 from gdn_value_axis import GROUPED, TILED, ValueAxisGeometry, ValueAxisRule, rule_for
 
@@ -36,7 +27,9 @@ _BNB_BLOCK = 256
 _BNB_QUANT_KEY = "__bnb_optimizer_quant_state__"
 _ADAM_STATE_KEYS = ("exp_avg", "exp_avg_sq", "max_exp_avg_sq")
 
-_CONFIGURED = False
+# Whether the adapter save/load hooks are installed. Held in a mapping, like every other
+# module patch in this tree, so configuring mutates state instead of rebinding a module name.
+_STATE: dict[str, Any] = {"configured": False}
 
 
 def geometry_for(model: torch.nn.Module) -> ValueAxisGeometry:
@@ -144,8 +137,6 @@ def _permute_quantized_entry(
     # The permutation splits quantization blocks: decode, relabel, re-encode. The kernel
     # requantizes from the dense moments on every step anyway, so this is the same rounding
     # the next optimizer step would have applied.
-    import bitsandbytes.functional as bnb_functional
-
     for key, absmax_key, qmap_key in (
         ("state1", "absmax1", "qmap1"),
         ("state2", "absmax2", "qmap2"),
@@ -252,7 +243,7 @@ def saving_optimizer_state(
     optimizer: torch.optim.Optimizer | None, model: torch.nn.Module | None
 ) -> Generator[None]:
     """Convert `optimizer.state_dict()` to grouped order for the duration of the block."""
-    if not _CONFIGURED or optimizer is None or model is None:
+    if not _STATE["configured"] or optimizer is None or model is None:
         yield
         return
     original = optimizer.state_dict
@@ -281,7 +272,7 @@ def loading_optimizer_state(
     optimizer: torch.optim.Optimizer | None, model: torch.nn.Module | None
 ) -> Generator[None]:
     """Convert a loaded `optimizer.pt` from grouped order into the in-memory tiled layout."""
-    if not _CONFIGURED or optimizer is None or model is None:
+    if not _STATE["configured"] or optimizer is None or model is None:
         yield
         return
     original = optimizer.load_state_dict
@@ -315,13 +306,8 @@ def _wrap(target: Any, attribute: str, factory: Any) -> None:
 
 def configure_stock_checkpoint_layout() -> None:
     """Install the adapter save/load hooks. Idempotent."""
-    global _CONFIGURED
-    if _CONFIGURED:
+    if _STATE["configured"]:
         return
-
-    import peft
-    from peft import peft_model
-    from peft.utils import save_and_load
 
     def get_peft_model_state_dict_factory(original):
         def get_peft_model_state_dict(model, *args, **kwargs):
@@ -353,4 +339,4 @@ def configure_stock_checkpoint_layout() -> None:
                 module, "set_peft_model_state_dict", set_peft_model_state_dict_factory
             )
 
-    _CONFIGURED = True
+    _STATE["configured"] = True

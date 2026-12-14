@@ -13,7 +13,7 @@ Configuration:
 - batch size 1, sequence length 2048.
 - rank-4 ordinary and routed-expert LoRA.
 - 250 ordinary LoRA projections and 40 routed-expert wrappers. All 250 ordinary projections run the native dense-MMQ base in both directions, with no ordinary generic-dequant fallback.
-- the three GatedDeltaNet backward launchers (`gdn_bwd_dhu.py`, the widened `gdn_bwd_dqkwg.py`, and `gdn_wu_recompute.py`).
+- the GatedDeltaNet core, `gdn_core.py`, which replaces FLA's whole chunk rule with a head-major, native-tiled implementation (`docs/plan_qwen4_exp_gdn_forward.md` and `docs/plan_qwen4_exp_gdn_backward.md`, `## The head-major round`). It supersedes `gdn_bwd_dhu.py` and `gdn_wu_recompute.py`, which swapped individual kernels inside FLA's autograd function and are deleted.
 - non-reentrant gradient checkpointing on all 40 decoder layers.
 - bitsandbytes `adamw_8bit` for adapter parameters only.
 - top-8 routing active, with router-logit retention and the auxiliary balancing objective disabled.
@@ -117,11 +117,11 @@ A matched layer-10 sequence-2048 benchmark measured 93.38 ms for packed forward 
 ### GatedDeltaNet backward launchers
 
 Three drop-in launchers replace FLA's GatedDeltaNet backward kernels for the trained geometry (16 key heads, 32 value heads, head and value dim 128, convolution width 4):
-- `gdn_bwd_dhu.py` replaces the delta-rule state walk (`BT=64`, `BK=64`, `BV=32`, 8 warps, 2 stages).
-- `gdn_bwd_dqkwg.py` launches FLA's `chunk_bwd_dqkwg` kernel with `BK=128` and `BV=32`, exposing the wider key tile that FLA's collapsed `CONST_TILING` hides on gfx1151. The launcher uses FLA 0.6's flattened 2-D program grid.
-- `gdn_wu_recompute.py` recomputes W/U in `BD=32` blocks with two chunks per program, 1 warp, and 2 stages.
+- `gdn_core.py` replaces the delta-rule state walk, the WY solve and the `dq/dk/dg/db` epilogue together (`BT=64`, `BK=BV=32`, 8 warps, head-major).
+- `gdn_bwd_dqkwg.py` launched FLA's `chunk_bwd_dqkwg` kernel with `BK=128` and `BV=32`, exposing the wider key tile that FLA's collapsed `CONST_TILING` hides on gfx1151. It was removed with fla 0.6.1: FLA replaced that kernel with `chunk_gated_delta_rule_bwd_wy_dqkg`, whose inputs `(A, beta, v_new)` are a different decomposition, so the launcher does not apply.
+- `_hm_fwd_wy_kernel` computes W/U in `BD=32` blocks, 8 warps, 2 stages, spill-free.
 
-The launchers are installed by both `train_qwen3_5_35b.py` and `audit_qwen3_5_training_step.py`. The audit's `static_configuration` records them as installed. `test_gdn_bwd_dhu.py`, `test_gdn_bwd_dqkwg.py`, and `test_gdn_wu_recompute.py` pin their outputs and guards, and the full-step audit verifies the adapter gradients.
+The core is installed through `gdn_fused_prep.configure_fused_preparation`, which both `train_qwen3_5_35b.py` and `audit_qwen3_5_training_step.py` apply. The audit records the inventory as `fused_preparation`. `test_gdn_core.py` pins the core, the gated norm and a checkpointed real layer against FLA, and the full-step audit verifies the adapter gradients.
 
 Measured on the current batch-1 sequence-2048 profile:
 
@@ -364,7 +364,7 @@ Both the live allocation and the allocator reservation stay below the 16 GiB cla
 ## Remaining work
 
 - Retune the Triton kernels for Triton 3.9.
-  - the environment now uses Triton 3.9.0. Re-screen the 17 FLA autotuner preloads in `fla_tuning.py`, the `fast_moe_routing.py` gather/combine launch buckets, and the project Triton kernels (the GDN launchers, routing, and FLA/Liger norm and loss kernels) for `num_warps`, `num_stages`, and tile sizes.
+  - the environment now uses Triton 3.9.0. Re-screen the FLA autotuner baseline tables in `fla_tuning.py` (they are the comparison baseline, not a training path), the `fast_moe_routing.py` gather/combine launch buckets, and the project Triton kernels (the GDN launchers, routing, and FLA/Liger norm and loss kernels) for `num_warps`, `num_stages`, and tile sizes.
   - treat the current phase and kernel-family numbers as the Triton 3.9 starting point, not as the tuned optimum. Preserve the packed-base, numerical, and memory invariants while retuning.
 
 - Every GatedDeltaNet projection is done: the input, gate and output projections all run the native dense MMQ base in both directions, every quant type and matrix size they carry is an exact dense deployment key, and those keys are exercised on real payloads by `test_fast_lora.py::test_fast_lora_gdn_projections_take_the_native_base`. The current profile measures GatedDeltaNet forward at 520.0 ms, including 288.3 ms FLA/recurrent, 160.8 ms dense MMQ, 49.9 ms GEMM, and 21.0 ms copy/other. Actual GatedDeltaNet-side backward at 920.1 ms, including 432.3 ms FLA/recurrent, 265.8 ms other preparation/walk kernels, 143.5 ms dense MMQ, 44.7 ms GEMM, and 33.8 ms elementwise/reduction/copy. And 522.6 ms of checkpoint recompute. The old 217/471 ms generic-fallback figure is historical.

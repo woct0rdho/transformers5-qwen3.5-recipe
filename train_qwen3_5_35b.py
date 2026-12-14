@@ -27,12 +27,10 @@ from bf16_adapter_trainer import BF16AdapterTrainer
 from fast_lora import register_fast_lora
 from fast_moe_lora import register_fast_moe_lora
 from fast_moe_ranking import configure_fast_moe_ranking
-from fla_tuning import configure_qwen35_fla
-from gdn_bwd_dhu import install as install_gdn_bwd_dhu
-from gdn_bwd_dqkwg import install as install_gdn_bwd_dqkwg
+from gdn_core import checkpoint_context_fn
+from gdn_fused_prep import configure_fused_preparation
 from gdn_stock_checkpoints import configure_stock_checkpoint_layout
 from gdn_tiled_value_heads import configure_tiled_value_heads
-from gdn_wu_recompute import install as install_gdn_wu_recompute
 from gguf_dequant_compile import configure_compiled_gguf_dequantize
 from gguf_liger_loss import apply_gguf_liger_fused_linear_cross_entropy
 from qwen3_5_fused_norms import configure_qwen35_fused_norms
@@ -64,14 +62,10 @@ def main():
     set_seed(random_seed)
 
     configure_compiled_gguf_dequantize()
-    configure_qwen35_fla()
     configure_qwen35_flash_attention_2()
     # Checkpoints keep transformers' value-head layout while the model keeps the file's tiled order.
     configure_stock_checkpoint_layout()
     configure_tiled_value_heads()
-    install_gdn_bwd_dhu()
-    install_gdn_bwd_dqkwg()
-    install_gdn_wu_recompute()
 
     tokenizer = AutoTokenizer.from_pretrained(
         model_dir,
@@ -127,6 +121,7 @@ def main():
     model = get_peft_model(model, lora_config, autocast_adapter_dtype=False)
 
     apply_gguf_liger_fused_linear_cross_entropy(model)
+    configure_fused_preparation(model)
 
     # for layer in model.base_model.model.model.layers:
     #     layer.forward = torch.compile(
@@ -158,7 +153,10 @@ def main():
         bf16=True,
         optim="adamw_torch",  # replaced by AdamW8bitSR in BF16AdapterTrainer
         gradient_checkpointing=True,
-        gradient_checkpointing_kwargs={"use_reentrant": False},
+        gradient_checkpointing_kwargs={
+            "use_reentrant": False,
+            "context_fn": checkpoint_context_fn,
+        },
         remove_unused_columns=False,
         # torch_compile=True,
         # torch_compile_mode="max-autotune",

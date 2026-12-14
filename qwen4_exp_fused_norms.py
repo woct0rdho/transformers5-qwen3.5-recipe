@@ -14,13 +14,13 @@ Semantics preserved:
 - The same class with a `group_size` normalizes each group of the last dimension on its own. Liger has
   no group dimension, so those sites run the grouped kernel below, which is `dX`-only and therefore
   requires the frozen weight the checkpoint has.
-- `Qwen4ExpTextRMSNormGated` computes `weight * x_norm * activation(gate)` for the activation the
-  config declares, which is sigmoid on this checkpoint. FLA's contract for that is
-  `LayerNormGatedFunction` with `is_rms_norm=True`.
+The 36 gated recurrent norms are not patched here: `gdn_fused_prep`'s head-major layer runs
+`gdn_core.rms_norm_gated_head_major` on them directly, so this module never sees those sites and
+patching them would install a forward nothing calls.
 
 The 97 grouped norms inside the hyper-connections are served by that module's own forward, which owns
-the whole module, so this module counts them as skipped. What it serves is the 84 plain and gated
-norms (24 attention Q/K head, 24 indexer, 36 gated recurrent) and the three PLE grouped norms. The
+the whole module, so this module counts them as skipped. What it serves is the 48 plain norms (24
+attention Q/K head, 24 indexer) and the three PLE grouped norms. The
 patched module classes, parameter names, shapes and dtypes are unchanged, so PEFT serialization, the
 frozen-base contract and the audit inventories stay valid.
 """
@@ -30,12 +30,8 @@ from typing import Any
 import torch
 import triton
 import triton.language as tl
-from fla.modules.norm.fused_norm_gate import LayerNormGatedFunction
 from liger_kernel.ops import LigerRMSNormFunction
-from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-    Qwen4ExpTextRMSNorm,
-    Qwen4ExpTextRMSNormGated,
-)
+from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
 
 from module_patching import (
     ModulePatchSpec,
@@ -47,7 +43,6 @@ from module_patching import (
 _EXPECTED_RMSNORMS = 48
 _EXPECTED_GROUPED_RMSNORMS = 3
 _EXPECTED_SKIPPED_HYPER_CONNECTION_RMSNORMS = 97
-_EXPECTED_GATED_RMSNORMS = 36
 _SUBJECT = "Qwen4-Exp fused norm"
 # The checkpoint's grouped geometry, which is what the launch configuration below is tuned for.
 _GROUP = 2560
@@ -60,7 +55,6 @@ _NUM_STAGES = 1
 _LIGER_OFFSET = 1.0
 _LIGER_CASTING_MODE = "gemma"
 _LIGER_IN_PLACE = False
-_FLA_ACTIVATIONS = frozenset({"swish", "silu", "sigmoid"})
 _HYPER_CONNECTION_SUFFIX = ".hc_norm"
 _REFERENCE_ATTRIBUTE = "_qwen4_rmsnorm_reference"
 
@@ -239,27 +233,6 @@ def _grouped_rmsnorm_forward(
     return grouped_rms_norm(hidden_states, self.weight, self.eps, group)
 
 
-def _fla_gated_rmsnorm_forward(
-    self: Qwen4ExpTextRMSNormGated,
-    hidden_states: torch.Tensor,
-    gate: torch.Tensor | None = None,
-) -> torch.Tensor:
-    if gate is None:
-        raise RuntimeError("Qwen4-Exp gated RMSNorm requires its gate tensor")
-    return LayerNormGatedFunction.apply(
-        hidden_states,
-        gate,
-        self.weight,
-        None,
-        self.activation,
-        None,
-        self.variance_epsilon,
-        False,
-        False,
-        True,
-    )
-
-
 def _validate_rmsnorm(name: str, module: Qwen4ExpTextRMSNorm) -> None:
     require_cuda_weight(name, module, subject=_SUBJECT)
 
@@ -268,15 +241,6 @@ def _validate_grouped_rmsnorm(name: str, module: Qwen4ExpTextRMSNorm) -> None:
     require_cuda_weight(name, module, subject=_SUBJECT)
     if module.group_size is None:
         raise RuntimeError(f"Qwen4-Exp grouped RMSNorm {name!r} has no group size")
-
-
-def _validate_gated_rmsnorm(name: str, module: Qwen4ExpTextRMSNormGated) -> None:
-    require_cuda_weight(name, module, subject=_SUBJECT)
-    if module.activation not in _FLA_ACTIVATIONS:
-        raise RuntimeError(
-            f"Qwen4-Exp gated RMSNorm {name!r} uses unsupported activation "
-            f"{module.activation!r}"
-        )
 
 
 def _is_grouped_rmsnorm(name: str, module: Qwen4ExpTextRMSNorm) -> bool:
@@ -323,12 +287,6 @@ _SPECS = (
         matches=_is_plain_rmsnorm,
         validate=_validate_rmsnorm,
     ),
-    ModulePatchSpec(
-        module_type=Qwen4ExpTextRMSNormGated,
-        forward=_fla_gated_rmsnorm_forward,
-        handled_key="gated_rmsnorms",
-        validate=_validate_gated_rmsnorm,
-    ),
 )
 
 
@@ -341,7 +299,6 @@ def configure_qwen4_exp_fused_norms(model: torch.nn.Module) -> dict[str, Any]:
         "casting_mode": _LIGER_CASTING_MODE,
         "in_place": _LIGER_IN_PLACE,
     }
-    report["fla"] = {"activation": "silu", "is_rms_norm": True}
     report["group"] = _GROUP
     report["grouped_width"] = _GROUPED_WIDTH
     report["rows"] = sorted(_SUPPORTED_ROWS)
@@ -356,7 +313,6 @@ def require_complete_qwen4_exp_fused_norms(
     expected_skipped_hyper_connection_rmsnorms: int = (
         _EXPECTED_SKIPPED_HYPER_CONNECTION_RMSNORMS
     ),
-    expected_gated_rmsnorms: int = _EXPECTED_GATED_RMSNORMS,
 ) -> None:
     """Fail closed unless the fixed Qwen4-Exp norm inventory was handled."""
 
@@ -368,7 +324,6 @@ def require_complete_qwen4_exp_fused_norms(
             "skipped_hyper_connection_rmsnorms": (
                 expected_skipped_hyper_connection_rmsnorms
             ),
-            "gated_rmsnorms": expected_gated_rmsnorms,
         },
         subject=_SUBJECT,
     )

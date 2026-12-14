@@ -167,12 +167,11 @@ def test_scoped_q8_0_liger_loss_matches_logical_reference() -> None:
     reference.backward()
     del logical_weight
 
-    materializations = 0
+    materializations = [0]
     original_materialize = head.materialize_logical_weight
 
     def counted_materialize(**kwargs):
-        nonlocal materializations
-        materializations += 1
+        materializations[0] += 1
         return original_materialize(**kwargs)
 
     head.__dict__["materialize_logical_weight"] = counted_materialize
@@ -188,7 +187,7 @@ def test_scoped_q8_0_liger_loss_matches_logical_reference() -> None:
     torch.testing.assert_close(
         require_grad(hidden_scoped), require_grad(hidden_reference), rtol=0, atol=0
     )
-    assert materializations == 1
+    assert materializations[0] == 1
     assert head.weight.grad is None
     assert torch.isfinite(scoped)
     assert torch.isfinite(require_grad(hidden_scoped)).all()
@@ -231,12 +230,11 @@ def test_packed_q8_0_liger_loss_uses_native_mmq_without_materializing_head() -> 
     )
     reference.backward()
 
-    materializations = 0
+    materializations = [0]
     original_materialize = head.materialize_logical_weight
 
     def counted_materialize(**kwargs):
-        nonlocal materializations
-        materializations += 1
+        materializations[0] += 1
         return original_materialize(**kwargs)
 
     head.__dict__["materialize_logical_weight"] = counted_materialize
@@ -258,7 +256,7 @@ def test_packed_q8_0_liger_loss_uses_native_mmq_without_materializing_head() -> 
         packed.backward()
 
     torch.testing.assert_close(packed, reference, rtol=1e-3, atol=1e-3)
-    assert materializations == 0
+    assert materializations[0] == 0
     assert "torch_ggml_ops._mmq_launch.default" in operations
     assert "torch_ggml_ops._mmq_grad_input_launch.default" in operations
     assert torch.isfinite(require_grad(hidden_packed)).all()

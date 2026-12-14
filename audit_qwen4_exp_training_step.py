@@ -29,6 +29,7 @@ from transformers.integrations.gguf.modules import (
 )
 from transformers.integrations.gguf.moe import GgufExperts
 from transformers.integrations.gguf.reader import GgufHeader, read_gguf_header
+from transformers.masking_utils import build_selection_mask, create_compression_mask
 from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextAttention,
     Qwen4ExpTextDecoderLayer,
@@ -42,12 +43,14 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 from adamw_8bit_sr import AdamW8bitSR
 from fast_lora import FastGgufLoraLinear, FastLoraLinear
 from fast_moe_ranking import configure_fast_moe_ranking
-from fla_tuning import configure_qwen4_exp_fla, require_complete_qwen4_exp_fla
-from gdn_bwd_dhu import install as install_gdn_bwd_dhu
-from gdn_bwd_dqkwg import install as install_gdn_bwd_dqkwg
+from gdn_core import checkpoint_context_fn, rms_norm_gated_head_major
+from gdn_fused_prep import (
+    configure_fused_preparation,
+    count_gdn_layers,
+    require_fused_preparation,
+)
 from gdn_tiled_value_heads import configure_tiled_value_heads, require_tiled_value_heads
 from gdn_tiled_value_heads import report as tiled_value_head_report
-from gdn_wu_recompute import install as install_gdn_wu_recompute
 from gguf_dequant_compile import configure_compiled_gguf_dequantize
 from ple_disk_residency import (
     configure_ple_disk_residency,
@@ -64,11 +67,6 @@ from qwen4_exp_fused_norms import (
     grouped_rms_norm,
     grouped_rms_norm_serves,
     require_complete_qwen4_exp_fused_norms,
-)
-from qwen4_exp_indexer import (
-    configure_qwen4_exp_indexer_fast_path,
-    reference_indexer_mask,
-    require_complete_qwen4_exp_indexer,
 )
 from qwen4_exp_liger_hc import (
     configure_qwen4_exp_hc_norm,
@@ -89,10 +87,7 @@ from qwen4_exp_lora import (
     register_qwen4_exp_adapters,
     require_complete_qwen4_exp_frozen_mmq,
 )
-from qwen4_exp_moe_lora import (
-    QWEN4_EXP_EXPERTS_IMPLEMENTATION,
-    Qwen4ExpGgufMoeLora,
-)
+from qwen4_exp_moe_lora import QWEN4_EXP_EXPERTS_IMPLEMENTATION, Qwen4ExpGgufMoeLora
 from qwen4_exp_profiler import profile_warmed_training_update
 from training_audit import (
     audit_optimizer,
@@ -183,6 +178,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--moe-weight-decay", type=float, default=1e-3)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
+    parser.add_argument(
+        "--fused-preparation",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="install the head-major GatedDeltaNet layer and gate its inventory",
+    )
     parser.add_argument("--row-start", type=int, default=0)
     parser.add_argument("--seed", type=int, default=19_260_817)
     return parser.parse_args()
@@ -413,12 +414,15 @@ def audit_ple_table(model: torch.nn.Module) -> dict[str, Any]:
 def audit_qsa_indexer_skip(
     model: torch.nn.Module, config: Any, sequence_length: int
 ) -> dict[str, Any]:
-    """Prove the short circuit returns the mask the reference indexer would have returned.
+    """Prove the premise the QSA kernels rely on: the selection is the causal-padding set.
 
-    The selection is exhaustive at the audited length, so the mask does not depend on the scores and
-    this gate can compare against the causal-plus-padding mask directly. The padded case is what the
-    training collator produces for a short sample, and the reference is the module's own forward,
-    which the patch keeps.
+    The QSA attention patch replaces the whole module forward, so it never runs the indexer and never
+    builds a selection. What licenses that is this: at this length the module's own selection covers
+    exactly the causal-minus-padding set, which the kernels apply from their own loop bounds. The gate
+    builds the model's real cumulative-count compression mask, runs the module's own indexer,
+    scatters its indices with the attention's own `build_selection_mask`, and compares the result
+    against the causal-plus-padding set. Rows the collator pads out carry no gradient and are not
+    compared.
     """
 
     text_config = getattr(config, "text_config", config)
@@ -463,21 +467,33 @@ def audit_qsa_indexer_skip(
     }
     report: dict[str, Any] = {"indexer": name, "sequence_length": sequence_length}
     for label, valid in cases.items():
-        attention_mask = (causal[None, None] & valid[:, None, None, :]).contiguous()
-        reference_mask = reference_indexer_mask(
-            indexer, hidden_states, (cos, sin), attention_mask
+        compression_mask = create_compression_mask(
+            config,
+            hidden_states,
+            valid,
+            group_size=int(indexer.compress_ratio),
         )
-        patched_mask = indexer(hidden_states, (cos, sin), attention_mask, None)
-        matches_reference = bool(torch.equal(reference_mask, attention_mask))
-        returns_mask = patched_mask is attention_mask
-        if not matches_reference or not returns_mask:
+        indices = indexer(hidden_states, (cos, sin), compression_mask, None)
+        selected = build_selection_mask(indices, sequence_length)
+        # `build_selection_mask` keeps the selection's leading shape, which for this module is
+        # `[batch, sequence]` with no head axis, so the causal reference has to match it.
+        expected = causal[None] & valid[:, None, :]
+        if selected.shape != expected.shape:
             raise RuntimeError(
-                f"QSA indexer short circuit disagrees with the reference for {label}: "
-                f"reference_equals_mask={matches_reference}, patched_returns_mask={returns_mask}"
+                f"QSA indexer selection is {tuple(selected.shape)}, "
+                f"expected {tuple(expected.shape)}"
+            )
+        live = valid[0]
+        rows_live = int(live.sum())
+        matches_selection = bool(torch.equal(selected[:, live], expected[:, live]))
+        if not matches_selection:
+            raise RuntimeError(
+                f"the QSA indexer's selection is not the causal-padding set for {label}, so the "
+                f"dense attention kernels are not equivalent to the model's path"
             )
         report[label] = {
-            "reference_equals_mask": matches_reference,
-            "patched_returns_mask": returns_mask,
+            "rows_compared": rows_live,
+            "selection_is_causal": matches_selection,
         }
     return report
 
@@ -487,10 +503,11 @@ def audit_qsa_attention_equivalence(
 ) -> dict[str, Any]:
     """Prove the QSA kernels agree with the model's SDPA path on the same inputs.
 
-    The indexer is already short circuited, so the only difference between the two paths is the
-    attention itself. The right-padded case is what the collator produces for a short sample. Only
-    the rows that carry an incoming gradient are compared, because the collator masks the labels of
-    the padded rows.
+    Both paths take the same tensor, the cumulative-count compression mask the model builds for this
+    layer type: the module's forward hands it to its indexer, and the patched forward reads the
+    per-sample key bound from its last entry. The right-padded case is what the collator produces
+    for a short sample, and only the rows that carry an incoming gradient are compared, because the
+    collator masks the labels of the padded rows.
     """
 
     text_config = getattr(config, "text_config", config)
@@ -524,7 +541,6 @@ def audit_qsa_attention_equivalence(
         (1, sequence_length, rotary_dim), generator=generator, dtype=torch.float32
     ).to(device=device, dtype=dtype)
     positions = torch.arange(sequence_length, device=device)
-    causal = positions[:, None] >= positions[None, :]
     cases = {
         "all_visible": torch.ones(
             (1, sequence_length), dtype=torch.bool, device=device
@@ -533,13 +549,16 @@ def audit_qsa_attention_equivalence(
     }
     report: dict[str, Any] = {"attention": name, "sequence_length": sequence_length}
     for label, valid in cases.items():
-        attention_mask = (causal[None, None] & valid[:, None, None, :]).contiguous()
-        # The module's own forward always receives the combined mask, indexer included, which is
-        # never None on this path.
+        compression_mask = create_compression_mask(
+            config,
+            hidden_states,
+            valid,
+            group_size=int(text_config.index_group_size),
+        )
         with torch.no_grad():
-            patched = attention(hidden_states, (cos, sin), attention_mask, None)[0]
+            patched = attention(hidden_states, (cos, sin), compression_mask, None)[0]
             reference = reference_attention_output(
-                attention, hidden_states, (cos, sin), attention_mask
+                attention, hidden_states, (cos, sin), compression_mask
             )
         rows = int(valid.sum())
         left = patched[:, :rows].float().flatten()
@@ -682,13 +701,15 @@ def audit_hc_norm_equivalence(
 def audit_fused_norm_equivalence(
     model: torch.nn.Module, sequence_length: int
 ) -> dict[str, Any]:
-    """Check the three norm contracts the fused patch installs.
+    """Check the three norm contracts the layer runs.
 
-    Every contract is compared against autograd on an fp64 transcription of the module's own
+    The plain and grouped norms go through `qwen4_exp_fused_norms`, and the 36 gated recurrent norms go
+    through `gdn_core.rms_norm_gated_head_major` because the fused GatedDeltaNet layer calls it
+    directly. Every contract is compared against autograd on an fp64 transcription of the module's own
     expression, forward and backward, so the check cannot repeat the algebra of the kernel it checks.
-    The scale vector is what all three have in common and where they differ: the module upcasts it,
-    and it is `1 + weight` for the plain and grouped norms but a plain `weight` for the gated one.
-    The grouped sites must also satisfy the kernel's predicate, so a silent fall back cannot pass.
+    The scale vector is what all three have in common and where they differ: the module upcasts it, and
+    it is `1 + weight` for the plain and grouped norms but a plain `weight` for the gated one. The
+    grouped sites must also satisfy the kernel's predicate, so a silent fall back cannot pass.
     """
 
     plain = [
@@ -763,13 +784,26 @@ def audit_fused_norm_equivalence(
             )
         return {"rmse": rmse, "cosine": cosine}
 
-    def check_site(label, name, module, group, offset, eps, gate=None, activation=None):
+    def check_site(
+        label,
+        name,
+        module,
+        group,
+        offset,
+        eps,
+        gate=None,
+        activation=None,
+        run=None,
+    ):
         width = int(module.weight.numel())
         x = rand(sequence_length, width)
         cotangent = rand(sequence_length, width)
         leaf = x.detach().requires_grad_(True)
         gate_leaf = None if gate is None else gate.detach().requires_grad_(True)
-        output = module(leaf) if gate_leaf is None else module(leaf, gate_leaf)
+        if run is None:
+            output = module(leaf) if gate_leaf is None else module(leaf, gate_leaf)
+        else:
+            output = run(module.weight, leaf, gate_leaf)
         output.backward(cotangent)
         want, want_dx, want_dgate = truth(
             x, module.weight, cotangent, eps, group, offset, gate, activation
@@ -797,6 +831,23 @@ def audit_fused_norm_equivalence(
     name, module = gated[0]
     width = int(module.weight.numel())
     activation = activation_of(module)
+
+    def run_gated(weight, x, gate):
+        # The layer hands the kernel one head-major value head, `[B, HV, T, D]`, and the gate's own
+        # axis as the token-major `[B, T, HV, D]`, so the audit drives it the same way.
+        head_dim = width
+        head_major = x.reshape(1, 1, sequence_length, head_dim)
+        z = gate.reshape(1, sequence_length, 1, head_dim)
+        # `activation` above is the callable the fp64 truth uses. The kernel takes the config name.
+        out = rms_norm_gated_head_major(
+            head_major,
+            z,
+            weight,
+            eps=float(module.variance_epsilon),
+            activation=str(module.activation),
+        )
+        return out.reshape(sequence_length, width)
+
     report["gated"] = check_site(
         "gated",
         name,
@@ -806,8 +857,10 @@ def audit_fused_norm_equivalence(
         float(module.variance_epsilon),
         gate=rand(sequence_length, width),
         activation=activation,
+        run=run_gated,
     )
     report["gated"]["activation"] = module.activation
+    report["gated"]["kernel"] = "gdn_core.rms_norm_gated_head_major"
 
     name, module = grouped[0]
     group = module.group_size
@@ -1207,10 +1260,6 @@ def main() -> None:
     report["static_configuration"] = {
         "compiled_gguf_dequant": configure_compiled_gguf_dequantize(),
         "tiled_value_heads": configure_tiled_value_heads(),
-        "fla_cache_entries": configure_qwen4_exp_fla(),
-        "gdn_bwd_dhu": install_gdn_bwd_dhu(),
-        "gdn_bwd_dqkwg": install_gdn_bwd_dqkwg(),
-        "gdn_wu_recompute": install_gdn_wu_recompute(),
         "ple_disk": configure_ple_disk_residency(
             # The split backbone stores the per-layer embedding as a separate engram file.
             checkpoint=args.model_dir / args.gguf_engram,
@@ -1253,33 +1302,25 @@ def main() -> None:
     report["ranking"] = configure_fast_moe_ranking(model)
     report["frozen_mmq"] = configure_qwen4_exp_frozen_mmq(model)
     require_complete_qwen4_exp_frozen_mmq(report["frozen_mmq"])
-    report["qsa_indexer"] = configure_qwen4_exp_indexer_fast_path(model)
-    report["qsa_indexer"]["applied"] = args.sequence_length <= int(
-        report["qsa_indexer"]["exhaustive_upto"]
-    )
-    require_complete_qwen4_exp_indexer(
-        report["qsa_indexer"],
-        sequence_length=args.sequence_length
-        if report["qsa_indexer"]["applied"]
-        else None,
-    )
-    report["qsa_indexer_skip"] = run_phase(
-        report["timeline"],
-        "qsa_indexer_skip",
-        lambda: audit_qsa_indexer_skip(model, model.config, args.sequence_length),
-    )
     report["qsa_attention"] = configure_qwen4_exp_qsa_attention(
         model, sequence_length=args.sequence_length
     )
     require_complete_qwen4_exp_qsa_attention(
         report["qsa_attention"], sequence_length=args.sequence_length
     )
+    # The attention kernels are proven against the model's own SDPA chain before the indexer's short
+    # circuit is installed, so the reference path still runs the model's own selection.
     report["qsa_attention_equivalence"] = run_phase(
         report["timeline"],
         "qsa_attention_equivalence",
         lambda: audit_qsa_attention_equivalence(
             model, model.config, args.sequence_length
         ),
+    )
+    report["qsa_indexer_skip"] = run_phase(
+        report["timeline"],
+        "qsa_indexer_skip",
+        lambda: audit_qsa_indexer_skip(model, model.config, args.sequence_length),
     )
     report["tiled_value_heads"] = dict(
         report["static_configuration"]["tiled_value_heads"]
@@ -1318,6 +1359,12 @@ def main() -> None:
 
     model = run_phase(report["timeline"], "adapter_injection", inject_adapters)
     apply_qwen4_exp_liger_fused_linear_cross_entropy(model)
+    if args.fused_preparation:
+        report["fused_preparation"] = configure_fused_preparation(model)
+        require_fused_preparation(
+            report["fused_preparation"], expected_gdn_layers=count_gdn_layers(model)
+        )
+        persist()
     report["liger_loss"] = {
         "patched": True,
         "lm_head_quant_type": int(
@@ -1348,7 +1395,10 @@ def main() -> None:
     persist()
 
     model.gradient_checkpointing_enable(
-        gradient_checkpointing_kwargs={"use_reentrant": False}
+        gradient_checkpointing_kwargs={
+            "use_reentrant": False,
+            "context_fn": checkpoint_context_fn,
+        }
     )
     model.enable_input_require_grads()
     model.train()
@@ -1445,9 +1495,6 @@ def main() -> None:
     validate_loss_output(first_output, "first forward")
     first_loss = float(first_output.loss.detach())
     run_phase(report["timeline"], "first_backward", first_output.loss.backward)
-    report["fla_tuning"] = require_complete_qwen4_exp_fla(
-        report["static_configuration"]["fla_cache_entries"]
-    )
     first_gradients = summarize_gradients(model, "first_backward")
     validate_first_gradients(first_gradients, require_complete=require_complete)
     report["first_backward"] = {

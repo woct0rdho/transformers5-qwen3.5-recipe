@@ -7,8 +7,12 @@ grouped layouts agree on quantization blocks, and a single re-rounding where the
 
 from pathlib import Path
 
+import accelerate
+import bitsandbytes.functional as bnb
 import pytest
 import torch
+from peft import LoraConfig, get_peft_model
+from safetensors import safe_open
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -227,8 +231,6 @@ def test_float_optimizer_state_round_trip(tmp_path: Path) -> None:
 
 
 def _quantized_entry(shape: tuple[int, ...], scale: float = 0.01) -> dict:
-    bnb = pytest.importorskip("bitsandbytes.functional")
-    pytest.importorskip("bitsandbytes")
     qmap = bnb.create_dynamic_map(signed=True)
     dense = torch.randn(shape) * scale
     codes, state = bnb.quantize_blockwise(dense, code=qmap, blocksize=256)
@@ -245,8 +247,6 @@ def _quantized_entry(shape: tuple[int, ...], scale: float = 0.01) -> dict:
 
 def test_quantized_state_is_exact_where_blocks_align() -> None:
     """`in_proj_qkv`/`in_proj_z` rows move in 512-element runs, so codes and absmax move untouched."""
-    bnb = pytest.importorskip("bitsandbytes.functional")
-    pytest.importorskip("bitsandbytes")
     geometry = ValueAxisGeometry(
         key_heads=2, heads_per_key_head=2, head_dim=128, key_head_dim=4
     )
@@ -271,13 +271,10 @@ def test_quantized_state_is_exact_where_blocks_align() -> None:
     )
     for key, tensor in reference.items():
         assert torch.equal(entry[key], tensor), key
-    del bnb
 
 
 def test_quantized_state_survives_the_straddling_columns() -> None:
     """`out_proj.lora_A` columns are 128 elements, so they split the 256-element blocks."""
-    bnb = pytest.importorskip("bitsandbytes.functional")
-    pytest.importorskip("bitsandbytes")
     geometry = ValueAxisGeometry(
         key_heads=2, heads_per_key_head=2, head_dim=128, key_head_dim=4
     )
@@ -307,10 +304,6 @@ def test_quantized_state_survives_the_straddling_columns() -> None:
 
 
 def test_peft_save_writes_grouped_and_load_restores_tiled(tmp_path: Path) -> None:
-    pytest.importorskip("peft")
-    from peft import LoraConfig, get_peft_model
-    from safetensors import safe_open
-
     configure_stock_checkpoint_layout()
     model = get_peft_model(
         _model(),
@@ -363,7 +356,6 @@ def test_peft_save_writes_grouped_and_load_restores_tiled(tmp_path: Path) -> Non
 
 def test_hooks_survive_accelerates_optimizer_wrapper(tmp_path: Path) -> None:
     """`Trainer` saves through `AcceleratedOptimizer`, which forwards `state_dict`/`load_state_dict`."""
-    accelerate = pytest.importorskip("accelerate")
     configure_stock_checkpoint_layout()
     model = _model()
     optimizer, snapshot = _state_after_one_step(model)

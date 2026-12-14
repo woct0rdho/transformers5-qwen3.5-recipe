@@ -31,9 +31,11 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+import bitsandbytes.functional as bnb_functional
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
+from transformers import AutoConfig
 
 from gdn_stock_checkpoints import permute_state_entry
 from gdn_value_axis import GROUPED, TILED, ValueAxisGeometry, rule_for
@@ -279,8 +281,6 @@ def main() -> int:
 
 def _geometry_from_config(source_dir: Path) -> ValueAxisGeometry:
     try:
-        from transformers import AutoConfig
-
         config = json.loads(
             (source_dir / "adapter_config.json").read_text(encoding="utf-8")
         )
@@ -408,8 +408,6 @@ def _quant(entry: dict[str, Any]) -> dict[str, Any]:
 
 
 def _decode(quant: dict[str, Any], key: str) -> torch.Tensor:
-    import bitsandbytes.functional as bnb_functional
-
     suffix = key[-1]
     return bnb_functional.dequantize_blockwise(
         quant[key],

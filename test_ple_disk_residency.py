@@ -16,6 +16,7 @@ from transformers.integrations.gguf.gguf_quantized_parameter import (
     GgufQuantizedParameter,
 )
 from transformers.integrations.gguf.modules import GgufEmbedding
+from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextNGramEmbedding
 
 import ple_disk_residency as ple
 from ple_disk_residency import (
@@ -224,7 +225,7 @@ def test_patched_forward_equals_the_resident_payload(tmp_path, monkeypatch) -> N
     expected = resident(ids)
 
     state = _state(geometry)
-    monkeypatch.setattr(ple, "_STATE", state)
+    monkeypatch.setattr(ple, "_STATE", {"state": state, "hooks_installed": False})
     patched = _module(geometry, payload, resident=False)
     assert torch.equal(patched(ids), expected)
     # the same lookup again must come out of the step's cache, not off the disk
@@ -239,7 +240,9 @@ def test_patched_forward_equals_the_resident_payload(tmp_path, monkeypatch) -> N
 
 def test_patched_forward_refuses_a_resident_payload(tmp_path, monkeypatch) -> None:
     geometry, payload = _table(tmp_path)
-    monkeypatch.setattr(ple, "_STATE", _state(geometry))
+    monkeypatch.setattr(
+        ple, "_STATE", {"state": _state(geometry), "hooks_installed": False}
+    )
     module = _module(geometry, payload, resident=True)
     cast(Any, module).forward = MethodType(ple._ple_embedding_forward, module)
     with pytest.raises(PleDiskError, match="still holds a payload"):
@@ -249,7 +252,7 @@ def test_patched_forward_refuses_a_resident_payload(tmp_path, monkeypatch) -> No
 def test_patching_a_model_installs_once_and_validates(tmp_path, monkeypatch) -> None:
     geometry, _ = _table(tmp_path)
     monkeypatch.setitem(ple._PENDING, "geometry", geometry)
-    monkeypatch.setattr(ple, "_STATE", None)
+    monkeypatch.setattr(ple, "_STATE", {"state": None, "hooks_installed": False})
     layer, _recorder = _layer(rows=2048)
     cast(Any, layer).ngram_embedding = _module(geometry, _payload(), resident=False)
     model = torch.nn.Module()
@@ -324,10 +327,6 @@ class _IdRecorder(torch.nn.Module):
 def _layer(
     heads_per_ngram: int = 4, ngram_size: int = 3, head_dim: int = 4, rows: int = 4096
 ):
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-        Qwen4ExpTextNGramEmbedding,
-    )
-
     heads = (ngram_size - 1) * heads_per_ngram
     base = 128
     sizes = [base + 7 * head for head in range(heads)]
@@ -415,7 +414,7 @@ def test_prefetch_uses_the_layer_arithmetic(tmp_path, monkeypatch) -> None:
     layer, _recorder = _layer(rows=2048)
     state.layer = layer
     state.id_source = NgramIdSource.from_layer(layer)
-    monkeypatch.setattr(ple, "_STATE", state)
+    monkeypatch.setattr(ple, "_STATE", {"state": state, "hooks_installed": False})
     tokens = torch.randint(0, 256, (32,), dtype=torch.long)
     assert ple.prefetch_ple_rows(torch.nn.Module(), tokens) > 0
     rows = np.unique(state.id_source.ids_from_tokens(tokens.numpy()).reshape(-1))
@@ -431,7 +430,7 @@ def test_prefetch_covers_a_padded_batch(tmp_path, monkeypatch) -> None:
     layer, _recorder = _layer(rows=2048)
     state.layer = layer
     state.id_source = NgramIdSource.from_layer(layer)
-    monkeypatch.setattr(ple, "_STATE", state)
+    monkeypatch.setattr(ple, "_STATE", {"state": state, "hooks_installed": False})
     tokens = torch.randint(0, 256, (4, 64), dtype=torch.long)
     valid = torch.ones_like(tokens, dtype=torch.bool)
     valid[1, 40:] = False
@@ -461,7 +460,7 @@ def test_prefetch_covers_a_padded_batch(tmp_path, monkeypatch) -> None:
 def test_prefetch_serves_the_forward_of_a_batched_layer(tmp_path, monkeypatch) -> None:
     geometry, payload = _table(tmp_path, rows=2048)
     state = _state(geometry)
-    monkeypatch.setattr(ple, "_STATE", state)
+    monkeypatch.setattr(ple, "_STATE", {"state": state, "hooks_installed": False})
 
     tokens = torch.randint(0, 256, (4, 64), dtype=torch.long)
     valid = torch.ones_like(tokens, dtype=torch.bool)
@@ -496,7 +495,7 @@ def test_prefetch_ignores_device_tokens(tmp_path, monkeypatch) -> None:
     layer, _recorder = _layer(rows=2048)
     state.layer = layer
     state.id_source = NgramIdSource.from_layer(layer)
-    monkeypatch.setattr(ple, "_STATE", state)
+    monkeypatch.setattr(ple, "_STATE", {"state": state, "hooks_installed": False})
     with pytest.raises(PleDiskError, match="host token ids"):
         ple.prefetch_ple_rows(
             torch.nn.Module(), torch.zeros(4, dtype=torch.long, device="meta")

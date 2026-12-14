@@ -6,7 +6,7 @@ quantizer (`quantize_blockwise`/`dequantize_blockwise`) and its 8-bit blockwise 
 exactly while adding the stochastic rounding and fusing the step into one kernel.
 """
 
-import pytest
+import bitsandbytes.functional as bnb_functional
 import torch
 
 from adamw_8bit_sr import (
@@ -20,11 +20,10 @@ from adamw_8bit_sr import (
 
 
 def test_dynamic_qmap_matches_bitsandbytes() -> None:
-    bitsandbytes_functional = pytest.importorskip("bitsandbytes.functional")
     for signed in (True, False):
         assert torch.equal(
             dynamic_qmap(signed),
-            bitsandbytes_functional.create_dynamic_map(signed=signed),
+            bnb_functional.create_dynamic_map(signed=signed),
         )
 
 
@@ -47,8 +46,7 @@ def test_routed_expert_names() -> None:
 def _reference_step(
     p, g, state1, state2, absmax1, absmax2, lr, betas, eps, weight_decay, step
 ):
-    bitsandbytes_functional = pytest.importorskip("bitsandbytes.functional")
-    bitsandbytes_functional.optimizer_update_8bit_blockwise(
+    bnb_functional.optimizer_update_8bit_blockwise(
         "adam",
         g,
         p,

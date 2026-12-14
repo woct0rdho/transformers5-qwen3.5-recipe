@@ -14,6 +14,7 @@ The small geometry cases use a sequence length that is not a multiple of the tok
 masks in both kernels are exercised rather than bypassed.
 """
 
+import gc
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -29,9 +30,8 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 
 from gdn_fused_prep import (
     BLOCK_T,
-    BLOCK_T_LOAD,
-    DZ_DTYPE,
-    SKIPPED_KEY,
+    GATE_CHUNK,
+    RCP_LN2,
     configure_fused_preparation,
     fused_prep,
     report,
@@ -99,10 +99,14 @@ def _inputs(
 
 
 def _reference(tensors, key_heads: int, value_heads: int, head_dim: int):
-    """The model's preparation chain, in the tiled value-head convention."""
+    """The model's preparation chain, transposed into the layout the kernels emit.
+
+    The kernels write head-major and compact, so the reference is the same chain the model runs -
+    the `causal_conv1d` hub kernel with SiLU, FLA's `l2norm`, the sigmoid beta and the softplus gate -
+    followed by the same transposes and the chunk-local log2 cumsum the core reads.
+    """
     mixed = tensors["mixed"]
     batch, sequence, _ = mixed.shape
-    group = value_heads // key_heads
     # `causal_conv1d_fn` is the hub kernel the model dispatches to: zero padding of `taps - 1`,
     # truncation back to the sequence length, then SiLU.
     conv = causal_conv1d_fn(
@@ -114,14 +118,24 @@ def _reference(tensors, key_heads: int, value_heads: int, head_dim: int):
         [key_heads * head_dim, key_heads * head_dim, value_heads * head_dim],
         dim=-1,
     )
-    query = query.reshape(batch, sequence, key_heads, head_dim).repeat(1, 1, group, 1)
-    key = key.reshape(batch, sequence, key_heads, head_dim).repeat(1, 1, group, 1)
+    query = l2norm(query.reshape(batch, sequence, key_heads, head_dim))
+    key = l2norm(key.reshape(batch, sequence, key_heads, head_dim))
     value = value.reshape(batch, sequence, value_heads, head_dim)
     beta = tensors["b"].sigmoid()
     gate = -tensors["a_log"].float().exp() * F.softplus(
         tensors["a"].float() + tensors["dt_bias"].float()
     )
-    return l2norm(query), l2norm(key), value, gate, beta
+    chunks = [
+        gate[:, start : start + GATE_CHUNK, :].cumsum(dim=1) * RCP_LN2
+        for start in range(0, sequence, GATE_CHUNK)
+    ]
+    return (
+        query.transpose(1, 2),
+        key.transpose(1, 2),
+        value.transpose(1, 2),
+        torch.cat(chunks, dim=1).transpose(1, 2),
+        beta.transpose(1, 2),
+    )
 
 
 def _fused(tensors, key_heads: int, value_heads: int, head_dim: int):
@@ -177,12 +191,14 @@ def test_forward_matches_the_reference_chain(
     fused = _fused(tensors, key_heads, value_heads, head_dim)
 
     # q and k are normalized and rounded to BF16, so they are held to the rounding of a unit row.
-    # g is FP32 throughout and beta is a pure sigmoid, so those two are nearly exact.
+    # The cumsummed gate is FP32 throughout but the kernel scales each term before accumulating while
+    # the reference accumulates and scales after, so the two differ by FP32 rounding and nothing else.
+    # beta is a pure sigmoid and comes out exact.
     bounds = (
         (0.99999, 5e-3),
         (0.99999, 5e-3),
         (0.99999, 5e-3),
-        (1.0, 1e-6),
+        (0.999999, 1e-6),
         (1.0, 1e-6),
     )
     for name, candidate, expected, (cosine, rmse) in zip(
@@ -225,16 +241,16 @@ def test_qwen4_geometry_and_layout() -> None:
 
     for tensor in fused:
         assert tensor.is_contiguous()
-    assert query.shape == (QWEN4[0], QWEN4[1], value_heads, head_dim)
-    assert value.shape == (QWEN4[0], QWEN4[1], value_heads, head_dim)
+    # Head-major and compact: `q` and `k` keep the key heads, and no value-head copy is materialised.
+    # The core reads value head `i_hv`'s key head as `i_hv % key_heads`, which is the same tiling the
+    # broadcast performed, so nothing here has to be duplicated.
+    assert query.shape == (QWEN4[0], key_heads, QWEN4[1], head_dim)
+    assert key.shape == (QWEN4[0], key_heads, QWEN4[1], head_dim)
+    assert value.shape == (QWEN4[0], value_heads, QWEN4[1], head_dim)
+    assert gate.shape == (QWEN4[0], value_heads, QWEN4[1])
     assert gate.dtype == torch.float32
     assert beta.dtype == torch.bfloat16
-
-    # The broadcast is tiled, not interleaved: head `i` carries key head `i % key_heads`, which is the
-    # order the packed `out_proj` rows want. Interleaving would put key head `i // group` there.
-    tiled = query.reshape(QWEN4[0], QWEN4[1], group, key_heads, head_dim)
-    for copy in range(1, group):
-        assert torch.equal(tiled[:, :, copy], tiled[:, :, 0])
+    assert group == value_heads // key_heads
 
     # The rows are already unit norm, so FLA's in-kernel normalization would be a round trip. This is
     # what lets the core run with `use_qk_l2norm_in_kernel=False`.
@@ -261,24 +277,12 @@ def test_non_contiguous_gradient_is_not_misread() -> None:
     inputs = [tensors[name] for name in names]
 
     contiguous = [torch.ones_like(output) for output in outputs]
-    expanded = list(contiguous)
-    expanded[3] = (
-        contiguous[3]
-        .expand(batch, sequence, value_heads)
-        .reshape(-1)[::1]
-        .reshape(batch, sequence, value_heads)
-    )
-    assert (
-        not expanded[3].is_contiguous()
-        or expanded[3].stride() == contiguous[3].stride()
-    )
-
     expected = torch.autograd.grad(
         outputs, inputs, grad_outputs=contiguous, retain_graph=True
     )
     # A stride-0 broadcast of the same values: same numbers, different memory layout.
-    widened = torch.ones(batch, 1, value_heads, device="cuda").expand(
-        batch, sequence, value_heads
+    widened = torch.ones(batch, value_heads, 1, device="cuda").expand(
+        batch, value_heads, sequence
     )
     assert not widened.is_contiguous()
     candidate = torch.autograd.grad(
@@ -319,7 +323,7 @@ def test_rejects_mismatched_shapes() -> None:
             value_heads=value_heads,
             head_dim=head_dim * 2,
         )
-    with pytest.raises(ValueError, match="must be a multiple of"):
+    with pytest.raises(ValueError, match="positive power of two"):
         fused_prep(
             tensors["mixed"],
             tensors["conv_weight"],
@@ -352,9 +356,8 @@ def test_rejects_mismatched_shapes() -> None:
 def test_report_describes_the_deployed_shape() -> None:
     summary = report()
     assert summary["block_t"] == BLOCK_T
-    assert summary["block_t_load"] == BLOCK_T_LOAD
+    assert summary["gate_chunk"] == GATE_CHUNK
     assert summary["taps"] == TAPS
-    assert summary["dz_dtype"] == str(DZ_DTYPE)
 
 
 def test_large_chunk_block_is_accepted() -> None:
@@ -362,7 +365,7 @@ def test_large_chunk_block_is_accepted() -> None:
     batch, sequence, key_heads, value_heads, head_dim = SMALL
     tensors = _inputs(batch, sequence, key_heads, value_heads, head_dim)
     baseline = _fused(tensors, key_heads, value_heads, head_dim)
-    for block_t, block_t_load in ((16, 4), (32, 8), (64, 16), (128, 32)):
+    for block_t in (16, 32, 64, 128):
         variant = fused_prep(
             tensors["mixed"],
             tensors["conv_weight"],
@@ -374,14 +377,12 @@ def test_large_chunk_block_is_accepted() -> None:
             value_heads=value_heads,
             head_dim=head_dim,
             block_t=block_t,
-            block_t_load=block_t_load,
         )
         for left, right in zip(variant, baseline, strict=True):
             assert left.shape == right.shape
             if left.dtype == torch.float32:
                 assert torch.allclose(left, right, atol=1e-6)
             else:
-                # Only the reduction order inside a row changes with the block size.
                 assert (
                     torch.equal(left, right)
                     or (left.float() - right.float()).abs().max() <= 2e-2
@@ -389,10 +390,39 @@ def test_large_chunk_block_is_accepted() -> None:
         del variant
 
 
+def test_no_reference_cycle_memory_leak() -> None:
+    """Repeated fwd+bwd steps must not retain autograd ctx / outputs without GC."""
+
+    batch, sequence, key_heads, value_heads, head_dim = QWEN4
+    tensors = _inputs(batch, sequence, key_heads, value_heads, head_dim, seed=31)
+    # Warm up Triton caches and allocator before measuring.
+    outs = _fused(tensors, key_heads, value_heads, head_dim)
+    _ = _gradients(outs, tensors)
+    del outs, _
+    gc.collect()
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated()
+
+    gc.disable()
+    try:
+        deltas = []
+        for _ in range(4):
+            outs = _fused(tensors, key_heads, value_heads, head_dim)
+            grads = _gradients(outs, tensors)
+            del outs, grads
+            torch.cuda.synchronize()
+            deltas.append(torch.cuda.memory_allocated() - baseline)
+    finally:
+        gc.enable()
+        gc.collect()
+    # Must stay bounded (zero per-step growth. old ctx.g = g leaked ~68 MB/step).
+    assert max(deltas) < 1024 * 1024, f"leaked memory across steps: {deltas}"
+
+
 WIRING_HIDDEN = 256
 WIRING_HEADS_KEY = 2
 WIRING_HEADS_VALUE = 4
-WIRING_HEAD_DIM = 64
+WIRING_HEAD_DIM = 128
 WIRING_ROWS = 64
 
 
@@ -492,29 +522,33 @@ def test_a_second_configuration_only_counts() -> None:
     assert second["patched"] == 0 and second["already_patched"] == 1
 
 
-def test_unsupported_geometry_is_skipped_not_patched() -> None:
-    """A layer the fused kernel cannot serve keeps the eager forward and is counted as skipped."""
+def test_unsupported_geometry_is_rejected_at_install() -> None:
+    """A layer the kernels cannot serve fails the install instead of keeping a second forward."""
 
     layer = _wiring_layer()
     layer.head_k_dim = WIRING_HEAD_DIM * 2
-    report_ = configure_fused_preparation(layer)
-    # A rejected site is counted only under the skip key, so nothing was handled and nothing patched.
-    assert report_["gdn_layers"] == 0
-    assert report_[SKIPPED_KEY] == 1
-    with pytest.raises(RuntimeError, match="incomplete"):
-        require_fused_preparation(report_, expected_gdn_layers=0)
-    require_fused_preparation(report_, expected_gdn_layers=0, expected_skipped=1)
+    with pytest.raises(RuntimeError, match="head dim"):
+        configure_fused_preparation(layer)
+
+    layer = _wiring_layer()
+    layer.norm.activation = "relu"
+    with pytest.raises(RuntimeError, match="gated norm activation"):
+        configure_fused_preparation(layer)
 
 
-def test_the_guard_rejects_paths_the_patch_does_not_serve() -> None:
-    """Decode and variable lengths fall through to the eager forward. Padding does not."""
+def test_the_forward_rejects_calls_the_kernels_do_not_serve() -> None:
+    """A decode cache and a packed batch raise. The kernels serve a dense training batch only."""
 
-    from gdn_fused_prep import _training_path_applies
-
-    assert _training_path_applies(None, {})
-    assert not _training_path_applies(cast(Cache, object()), {})
-    assert not _training_path_applies(None, {"cu_seqlens": torch.ones(2)})
-    assert not _training_path_applies(None, {"seq_idx": torch.ones(1, 2)})
+    configure_tiled_value_heads()
+    layer = _wiring_layer()
+    configure_fused_preparation(layer)
+    hidden = torch.zeros(
+        1, WIRING_ROWS, WIRING_HIDDEN, device="cuda", dtype=torch.bfloat16
+    )
+    with pytest.raises(RuntimeError, match="training only"):
+        layer(hidden, cache=cast(Cache, object()))
+    with pytest.raises(RuntimeError, match="dense batch"):
+        layer(hidden, cu_seqlens=torch.ones(2, dtype=torch.int32))
 
 
 def test_the_wiring_matches_the_eager_layer_with_a_padding_mask() -> None:

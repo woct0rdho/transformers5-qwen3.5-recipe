@@ -1,35 +1,15 @@
-"""Carry the GatedDeltaNet value axis in llama.cpp's order, so nothing is permuted at run time.
+"""Carry the GatedDeltaNet value axis in llama.cpp's tiled order, so nothing is permuted at run time.
 
-The file stores every value-indexed tensor in llama.cpp's tiled head order - value heads outer, key
-heads inner - because that is the order llama.cpp's graph consumes: its gated-delta-net output is
-reshaped to `head_v_dim * num_v_heads` and handed straight to `ssm_out`, and its key-to-value broadcast
-(`ggml_repeat_4d`) uses the same tiling. Transformers' convention is the grouped order, and its GGUF
-loader converts the file into it. For the tensors that produce the value axis the conversion is a row
-reorder of the packed payload, which is free, but the one tensor that consumes it would have to
-reorder its input on every call: the gather is a per-call cost that buys nothing, because the packed
-columns the projection multiplies are already in the order it wants to read them.
+The GGUF file stores every value-indexed tensor with value heads outer and key heads inner, the order
+llama.cpp's graph consumes. transformers' converter reorders it into the grouped layout, which would
+force a per-call gather in the one tensor that consumes the axis. This module wraps that conversion so
+the reorder is skipped, and pairs value head `i_hv` with key head `i_hv % H`, expanding the query and
+key inputs while a layer forward runs. Every other operation on the axis is per head, so nothing else
+changes. `in_proj_a` and `in_proj_b` keep the compiled-dequant base.
 
-This module keeps the file's order end to end instead:
-- `get_gguf_conversion_mapping` is wrapped so the load skips the value-head reorders. Everything else
-  the mapping does stays: the `(1 + weight)` norm offsets, `-exp(A_log)`, the `conv1d` unsqueeze, and the
-  renames.
-- The GatedDeltaNet kernels pair a value head with key head `value_head // groups` (grouped pairing).
-  While a layer forward runs, their query and key inputs are expanded with `repeat` (tiled pairing)
-  before the kernel, so the kernel sees the same head count and performs no pairing of its own. The
-  two conventions compute the same function under a relabeling of the value heads, and every other
-  operation on the value axis - the recurrent core, the gated norm, the depthwise conv, `A_log`,
-  `dt_bias`, `in_proj_a`/`in_proj_b` - is per head, so nothing else changes.
-
-`in_proj_a` and `in_proj_b` keep the compiled-dequant base: they are small, and their reorder was never
-a layout obstacle.
-
-The tiled order is a training-time choice, so it must not leak into checkpoints: an adapter factor on
-this axis saved tiled makes `convert_lora_to_gguf.py` permute it a second time. `gdn_stock_checkpoints`
-owns that boundary and is what the training script installs next to this patch, writing adapter weights
-and `optimizer.pt` in transformers' grouped order and permuting them back on `resume_from_checkpoint`.
-
-The module patches classes, the two GatedDeltaNet kernel entry points, and one loader function, so
-`configure_tiled_value_heads` has to run before the model is loaded.
+The tiled order is a training-time choice and must not leak into checkpoints, which is what
+`gdn_stock_checkpoints` owns. The module patches classes, the two kernel entry points and one loader
+function, so `configure_tiled_value_heads` has to run before the model is loaded.
 """
 
 import contextlib
@@ -43,6 +23,7 @@ from transformers.integrations.gguf.gguf_conversion_mapping import (
     TiledToGroupedInputs,
     TiledToGroupedRows,
 )
+from transformers.integrations.gguf.modules import GgufLinear
 from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeGatedDeltaNet
 from transformers.models.qwen4_exp import modeling_qwen4_exp
@@ -72,9 +53,9 @@ _STATE: dict[str, Any] = {
     "rewrites": 0,
     "layers": set(),
     "enabled": True,
+    "configured": False,
+    "dropped": 0,
 }
-_CONFIGURED = False
-_DROPPED = 0
 
 
 def _strip_value_reorders(mapping: list[Any]) -> int:
@@ -101,14 +82,13 @@ def _conversion_mapping(original):
         transforms = original(gguf_arch, config)
         if gguf_arch not in _TILED_ARCHITECTURES:
             return transforms
-        global _DROPPED
         dropped = _strip_value_reorders(transforms)
         if dropped != _EXPECTED_VALUE_REORDERS:
             raise RuntimeError(
                 f"{_SUBJECT}: expected {_EXPECTED_VALUE_REORDERS} value-head reorders for "
                 f"{gguf_arch!r}, dropped {dropped}. The loader's mapping changed."
             )
-        _DROPPED = dropped
+        _STATE["dropped"] = dropped
         return transforms
 
     return mapping
@@ -179,8 +159,7 @@ def configure_tiled_value_heads() -> dict[str, Any]:
     Must run before the model is loaded: the loader patch is consumed while weights are built.
     """
 
-    global _CONFIGURED
-    if _CONFIGURED:
+    if _STATE["configured"]:
         return report()
 
     wrapped = _conversion_mapping(gguf_utils.get_gguf_conversion_mapping)
@@ -191,7 +170,7 @@ def configure_tiled_value_heads() -> dict[str, Any]:
             setattr(modeling, name, _tiled_kernel(getattr(modeling, name)))
     for gdn_type in _GDN_TYPES:
         gdn_type.forward = _gdn_forward(gdn_type.forward)
-    _CONFIGURED = True
+    _STATE["configured"] = True
     return report()
 
 
@@ -211,8 +190,8 @@ def report() -> dict[str, Any]:
     """What the patches have done, for a gate to inspect after a forward."""
 
     return {
-        "configured": _CONFIGURED,
-        "value_reorders_dropped": _DROPPED,
+        "configured": _STATE["configured"],
+        "value_reorders_dropped": _STATE["dropped"],
         "tiled_rewrites": _STATE["rewrites"],
         "layers": len(_STATE["layers"]),
     }
@@ -227,8 +206,6 @@ def require_tiled_value_heads(
     patched, and no loaded module wants an input permutation. `report` carries the runtime half - how
     many layers actually took the tiled broadcast - which only a forward can fill in.
     """
-
-    from transformers.integrations.gguf.modules import GgufLinear
 
     gdn_layers = [
         module for module in model.modules() if isinstance(module, _GDN_TYPES)

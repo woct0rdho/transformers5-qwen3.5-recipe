@@ -3,20 +3,19 @@
 At `S = 2048` the twelve indexed-attention layers are dense causal grouped-query attention: 24 query
 heads over 2 KV heads, `head_dim` 256, a partial RoPE rotation of 64 applied before the call, and a
 sigmoid gate on the attention output. That is exactly the contract `qwen4_exp_qsa_attention_autograd`
-implements. The model's own path reaches the same arithmetic through masked SDPA, which the kernels
-replace.
+implements, and it is what the model's own path reaches through masked SDPA.
 
-The patch replaces the forward of each `Qwen4ExpTextAttention`. It skips the indexer call, whose
-selection is exhaustive at this length and which `qwen4_exp_indexer` already short circuits, takes the
-per-sample key bound from the model's own causal mask, and calls the kernels for the attention itself.
-Everything else in the module forward is unchanged: the same projections, the same q/k RMSNorm, the
-same partial RoPE, the same gate and the same `o_proj`.
+The patch replaces the forward of each `Qwen4ExpTextAttention`. It skips the indexer entirely - its
+selection is exhaustive at this length, which `audit_qwen4_exp_training_step.py`'s `qsa_indexer_skip`
+phase proves against the module's own indexer - reads the per-sample key bound from the cumulative
+counts the model hands the layer, and calls the kernels for the attention itself. Everything else in
+the module forward is unchanged: the same projections, the same q/k RMSNorm, the same partial RoPE,
+the same gate and the same `o_proj`.
 
-The model's forward is kept on the module as `_qwen4_qsa_forward_reference` and is what runs above the
-guard, so a batch, sequence length, dtype or cache the fixed-shape kernels do not serve keeps the
-model's behaviour rather than a fast path that no longer holds. Right padding is served natively: the
-audit's collator masks the padded rows' labels, so their incoming gradient is exactly zero, which is
-the contract the backward's pad handling assumes.
+There is no second path. A batch, sequence length, dtype or cache the fixed-shape kernels do not serve
+raises, because the trainers and the audits only ever run the shapes the kernels were built for.
+Right padding is served natively: the audit's collator masks the padded rows' labels, so their incoming
+gradient is exactly zero, which is the contract the backward's pad handling assumes.
 """
 
 from typing import Any
@@ -33,9 +32,9 @@ from module_patching import (
     patch_module_forwards,
     require_complete_inventory,
 )
-from qwen4_exp_indexer import EXPECTED_QSA_LAYERS
 from qwen4_exp_qsa_attention import qwen4_exp_qsa_attention_autograd
 
+EXPECTED_QSA_LAYERS = 12
 EXPECTED_SEQUENCE_LENGTH = 2048
 EXPECTED_QUERY_HEADS = 24
 EXPECTED_KV_HEADS = 2
@@ -45,60 +44,63 @@ SUPPORTED_BATCHES = frozenset({1, 4, 16})
 
 _SUBJECT = "Qwen4-Exp QSA attention"
 _MARKER = "_patched_qwen4_qsa_attention"
-_REFERENCE_ATTRIBUTE = "_qwen4_qsa_forward_reference"
+# Public alias: the indexer patch has to see whether this module's forward owns its attention.
+ATTENTION_MARKER = _MARKER
 
 
 def _key_end_from_mask(attention_mask: torch.Tensor | None) -> torch.Tensor | None:
-    """The per-sample key bound, read from the last row of the model's causal mask.
+    """The per-sample key bound the kernels take as `key_end`.
 
-    The model's mask is `[batch, 1, query, key]`. None of its rows is masked on the query side, so the
-    last row is an ordinary causal row over the whole sequence and the number of keys it leaves
-    visible is the right-padding bound the kernels take as `key_end`. Returns None for a mask shape or
-    dtype the wiring does not serve, which sends the call to the reference forward instead.
+    The indexed-attention layer is handed the cumulative valid-token counts,
+    `[batch, sequence + 1]` int, whose last entry per sample is the number of keys that sample may
+    see. That is exactly the right-padding bound the kernels cap the visible keys with. Causality
+    comes from the kernel's own loop bound.
     """
 
-    if not torch.is_tensor(attention_mask) or attention_mask.dim() != 4:
+    if not torch.is_tensor(attention_mask):
         return None
-    if attention_mask.shape[1] != 1:
-        return None
-    if attention_mask.shape[-2] != EXPECTED_SEQUENCE_LENGTH:
-        return None
-    row = attention_mask[:, 0, -1, :]
-    if row.dtype == torch.bool:
-        visible = row
-    elif row.is_floating_point():
-        visible = row > torch.finfo(row.dtype).min / 2
-    else:
-        return None
-    if visible.shape[-1] != EXPECTED_SEQUENCE_LENGTH:
-        return None
-    return visible.sum(dim=-1, dtype=torch.int32)
+    if attention_mask.dim() != 2 or attention_mask.shape[-1] not in (
+        EXPECTED_SEQUENCE_LENGTH + 1,
+        EXPECTED_SEQUENCE_LENGTH,
+    ):
+        raise RuntimeError(
+            f"Qwen4-Exp indexed attention expects the cumulative counts "
+            f"[batch, {EXPECTED_SEQUENCE_LENGTH + 1}], got "
+            f"{tuple(attention_mask.shape)} of {attention_mask.dtype}"
+        )
+    if attention_mask.is_floating_point() or attention_mask.dtype == torch.bool:
+        raise RuntimeError(
+            "Qwen4-Exp indexed attention expects integer cumulative counts, got "
+            f"{attention_mask.dtype}"
+        )
+    return attention_mask[:, -1].to(torch.int32)
 
 
-def _qwen4_qsa_forward_serves(
+def _require_served(
     module: Qwen4ExpTextAttention,
     hidden_states: torch.Tensor,
-    attention_mask: torch.Tensor | None,
     cache: Cache | None,
-) -> bool:
-    """Whether the fixed-shape kernels serve this call as it stands."""
+) -> None:
+    """Reject a call the fixed-shape kernels do not serve, instead of running another path."""
 
     if cache is not None:
-        return False
-    if hidden_states.dim() != 3:
-        return False
+        raise RuntimeError(
+            "the Qwen4-Exp QSA kernels serve training only. A decode cache needs the model's path"
+        )
     batch, sequence_length, _ = hidden_states.shape
-    if batch not in SUPPORTED_BATCHES or sequence_length != EXPECTED_SEQUENCE_LENGTH:
-        return False
+    if batch not in SUPPORTED_BATCHES:
+        raise RuntimeError(
+            f"the Qwen4-Exp QSA kernels serve batches {sorted(SUPPORTED_BATCHES)}, got {batch}"
+        )
+    if sequence_length != EXPECTED_SEQUENCE_LENGTH:
+        raise RuntimeError(
+            f"the Qwen4-Exp QSA kernels serve sequence length {EXPECTED_SEQUENCE_LENGTH}, "
+            f"got {sequence_length}"
+        )
     if hidden_states.dtype != torch.bfloat16:
-        return False
-    if module.head_dim != EXPECTED_HEAD_DIM:
-        return False
-    if module.num_key_value_groups != EXPECTED_QUERY_HEADS // EXPECTED_KV_HEADS:
-        return False
-    if float(module.attention_dropout) != 0.0:
-        return False
-    return _key_end_from_mask(attention_mask) is not None
+        raise RuntimeError(
+            f"the Qwen4-Exp QSA kernels serve bfloat16, got {hidden_states.dtype}"
+        )
 
 
 def _qwen4_qsa_attention_forward(
@@ -109,27 +111,11 @@ def _qwen4_qsa_attention_forward(
     cache: Cache | None = None,
     **kwargs: Any,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    reference = getattr(self, _REFERENCE_ATTRIBUTE, None)
-    if reference is None:
-        raise RuntimeError(
-            "Qwen4-Exp QSA attention has no reference forward to fall back to"
-        )
-    if not _qwen4_qsa_forward_serves(self, hidden_states, attention_mask, cache):
-        return reference(
-            hidden_states,
-            position_embeddings,
-            attention_mask,
-            cache,
-            **kwargs,
-        )
+    _require_served(self, hidden_states, cache)
     key_end = _key_end_from_mask(attention_mask)
     if key_end is None:
-        return reference(
-            hidden_states,
-            position_embeddings,
-            attention_mask,
-            cache,
-            **kwargs,
+        raise RuntimeError(
+            "the Qwen4-Exp QSA kernels need the model's cumulative-count attention mask"
         )
 
     # The model passes the full positions because the indexer needs them. The attention itself wants
@@ -174,16 +160,14 @@ def reference_attention_output(
 ) -> torch.Tensor:
     """Run the module's own forward, the one the patch replaces.
 
-    The audit uses this to prove that the patched forward agrees with the model's SDPA path on the
+    The patch replaces the instance's `forward`, so the class method is still the model's own path.
+    The audit uses it to prove that the patched forward agrees with the model's SDPA chain on the
     same inputs, with a right-padded case included.
     """
 
-    reference = getattr(module, _REFERENCE_ATTRIBUTE, None)
-    if reference is None:
-        raise RuntimeError(
-            "Qwen4-Exp QSA attention was not patched, so it has no reference forward"
-        )
-    return reference(hidden_states, position_embeddings, attention_mask, None)[0]
+    return Qwen4ExpTextAttention.forward(
+        module, hidden_states, position_embeddings, attention_mask, None
+    )[0]
 
 
 def _validate_qwen4_attention(name: str, module: Qwen4ExpTextAttention) -> None:
@@ -203,24 +187,12 @@ def _validate_qwen4_attention(name: str, module: Qwen4ExpTextAttention) -> None:
         )
 
 
-def _prepare_qwen4_attention(name: str, module: Qwen4ExpTextAttention) -> None:
-    """Keep the module's own forward, once, before it is replaced.
-
-    This runs on every pass, including passes over already-patched modules, so it must not capture
-    the patched forward as its own reference.
-    """
-
-    if not hasattr(module, _REFERENCE_ATTRIBUTE):
-        setattr(module, _REFERENCE_ATTRIBUTE, module.forward)
-
-
 _SPECS = (
     ModulePatchSpec(
         module_type=Qwen4ExpTextAttention,
         forward=_qwen4_qsa_attention_forward,
         handled_key="attention_layers",
         validate=_validate_qwen4_attention,
-        prepare=_prepare_qwen4_attention,
         marker=_MARKER,
         freeze_weight=False,
     ),

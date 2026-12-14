@@ -46,6 +46,12 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+from transformers.integrations.gguf.gguf_quantized_parameter import (
+    GgufQuantizedParameter,
+)
+from transformers.integrations.gguf.modules import GgufEmbedding
+from transformers.integrations.gguf.reader import GgufHeader
+from transformers.quantizers.quantizer_gguf import GgufHfQuantizer
 
 from module_patching import ModulePatchSpec, patch_module_forwards
 
@@ -124,8 +130,6 @@ class PleTableGeometry:
     def from_file(
         cls, path: Path | str, *, tensor: str = GGUF_TENSOR
     ) -> "PleTableGeometry":
-        from transformers.integrations.gguf.reader import GgufHeader
-
         # The engram can be a standalone PLE-only GGUF without `general.architecture`.
         header = GgufHeader.from_file(str(path), require_architecture=False)
         return cls.from_header(header, tensor=tensor)
@@ -487,14 +491,15 @@ class PleDiskState:
         }
 
 
-_STATE: PleDiskState | None = None
+# The configured residency, and whether the loader hooks are installed. Held in a mapping so
+# configuring mutates the mapping instead of rebinding a module name.
+_STATE: dict[str, Any] = {"state": None, "hooks_installed": False}
 _PENDING: dict[str, Any] = {}
-_HOOKS_INSTALLED = False
 
 
 def disk_state() -> PleDiskState | None:
     """The installed disk state, or None while the table is resident in memory."""
-    return _STATE
+    return _STATE["state"]
 
 
 def placeholder_for(geometry: PleTableGeometry) -> torch.nn.Parameter:
@@ -531,10 +536,8 @@ class _PleDiskSource:
 
 def _install_loader_hooks() -> None:
     """Hook the GGUF quantizer so the PLE tensor is a placeholder and is not reserved by the warmup."""
-    global _HOOKS_INSTALLED
-    if _HOOKS_INSTALLED:
+    if _STATE["hooks_installed"]:
         return
-    from transformers.quantizers.quantizer_gguf import GgufHfQuantizer
 
     original_state_dict = GgufHfQuantizer.get_state_dict
     original_element_size = GgufHfQuantizer.param_element_size
@@ -558,12 +561,12 @@ def _install_loader_hooks() -> None:
 
     GgufHfQuantizer.get_state_dict = get_state_dict
     GgufHfQuantizer.param_element_size = param_element_size
-    _HOOKS_INSTALLED = True
+    _STATE["hooks_installed"] = True
 
 
 def _ple_embedding_forward(module: Any, input: torch.Tensor) -> torch.Tensor:
     """`GgufEmbedding.forward` with the packed rows gathered from the file instead of a resident payload."""
-    state = _STATE
+    state = _STATE["state"]
     if state is None:
         raise PleDiskError(
             "the PLE disk state is not installed. Call require_ple_disk_residency()"
@@ -591,10 +594,6 @@ def _ple_embedding_forward(module: Any, input: torch.Tensor) -> torch.Tensor:
         payload = state.reader.gather(rows_cpu)
         state.seconds["gather"] += time.perf_counter() - started
         state.remember(rows_cpu, payload)
-
-    from transformers.integrations.gguf.gguf_quantized_parameter import (
-        GgufQuantizedParameter,
-    )
 
     started = time.perf_counter()
     payload = payload.to(input.device, non_blocking=True)
@@ -650,24 +649,21 @@ def require_ple_disk_residency(
     expected_sites: int = 1,
 ) -> dict[str, Any]:
     """Install the disk-backed forward on the PLE table and fail closed on anything unexpected."""
-    global _STATE
     geometry: PleTableGeometry | None = _PENDING.get("geometry")
     if geometry is None:
         raise PleDiskError(
             "configure_ple_disk_residency() was not called before the model was loaded"
         )
-    if _STATE is None:
+    if _STATE["state"] is None:
         reader = PleRowReader(geometry)
-        _STATE = PleDiskState(
+        _STATE["state"] = PleDiskState(
             geometry=geometry, reader=reader, identity=reader.sample_identity()
         )
-    state = _STATE
+    state = _STATE["state"]
     # The checkpoint is the authority on the table's shape. The caller only says it out loud when it wants
     # the load checked against a documented number.
     expected_rows = geometry.rows if expected_rows is None else expected_rows
     expected_dim = geometry.columns if expected_dim is None else expected_dim
-
-    from transformers.integrations.gguf.modules import GgufEmbedding
 
     def matches(name: str, module: torch.nn.Module) -> bool:
         return name.endswith(SITE_SUFFIX)
@@ -738,7 +734,7 @@ def prefetch_ple_rows(
     on the device, and copying them from the device would wait for work that is already queued. Returns the
     number of rows read, and zero when the table is resident and there is nothing to prefetch.
     """
-    state = _STATE
+    state = _STATE["state"]
     if state is None:
         return 0
     if state.id_source is None or state.layer is None:
