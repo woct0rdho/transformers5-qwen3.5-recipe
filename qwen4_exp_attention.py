@@ -1,16 +1,16 @@
 """Run the Qwen4-Exp QSA attention on the project's QSA kernels.
 
-At `S = 2048` the twelve indexed-attention layers are dense causal grouped-query attention: 24 query
-heads over 2 KV heads, `head_dim` 256, a partial RoPE rotation of 64 applied before the call, and a
-sigmoid gate on the attention output. That is exactly the contract `qwen4_exp_qsa_attention_autograd`
-implements, and it is what the model's own path reaches through masked SDPA.
+At `S = 2048` the indexed-attention layers are dense causal grouped-query attention: 24 query heads
+over 2 KV heads (`Qwen3.8-Flash-Next`) or 16 over 2 (`Qwen4-35B-A3B`), `head_dim` 256, a partial RoPE
+rotation of 64 applied before the call, and a sigmoid gate on the attention output. The patch replaces the whole `Qwen4ExpTextAttention` forward:
+the three projections and `o_proj` stay, and everything between them - q/k RMSNorm, partial RoPE, the
+attention kernel, the sigmoid gate, and their backward - is the fused chain in
+`qwen4_exp_qsa_prep.qsa_prep_attention_autograd`, so no intermediate tensor is copied or transposed
+outside the kernels.
 
-The patch replaces the forward of each `Qwen4ExpTextAttention`. It skips the indexer entirely - its
-selection is exhaustive at this length, which `audit_qwen4_exp_training_step.py`'s `qsa_indexer_skip`
-phase proves against the module's own indexer - reads the per-sample key bound from the cumulative
-counts the model hands the layer, and calls the kernels for the attention itself. Everything else in
-the module forward is unchanged: the same projections, the same q/k RMSNorm, the same partial RoPE,
-the same gate and the same `o_proj`.
+The indexer is skipped entirely: its selection is exhaustive at this length, which
+`audit_qwen4_exp_training_step.py`'s `qsa_indexer_skip` phase proves against the module's own indexer.
+The per-sample key bound comes from the cumulative counts the model hands the layer.
 
 There is no second path. A batch, sequence length, dtype or cache the fixed-shape kernels do not serve
 raises, because the trainers and the audits only ever run the shapes the kernels were built for.
@@ -22,30 +22,23 @@ from typing import Any
 
 import torch
 from transformers.cache_utils import Cache
-from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-    Qwen4ExpTextAttention,
-    apply_rotary_pos_emb,
-)
+from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextAttention
 
 from module_patching import (
     ModulePatchSpec,
     patch_module_forwards,
     require_complete_inventory,
 )
-from qwen4_exp_qsa_attention import qwen4_exp_qsa_attention_autograd
+from qwen4_exp_qsa_prep import qsa_prep_attention_autograd
 
 EXPECTED_QSA_LAYERS = 12
 EXPECTED_SEQUENCE_LENGTH = 2048
-EXPECTED_QUERY_HEADS = 24
-EXPECTED_KV_HEADS = 2
 EXPECTED_HEAD_DIM = 256
-EXPECTED_QUERY_FEATURES = EXPECTED_QUERY_HEADS * EXPECTED_HEAD_DIM
 SUPPORTED_BATCHES = frozenset({1, 4, 16})
+SUPPORTED_GROUP_SIZES = frozenset({8, 12})
 
 _SUBJECT = "Qwen4-Exp QSA attention"
 _MARKER = "_patched_qwen4_qsa_attention"
-# Public alias: the indexer patch has to see whether this module's forward owns its attention.
-ATTENTION_MARKER = _MARKER
 
 
 def _key_end_from_mask(attention_mask: torch.Tensor | None) -> torch.Tensor | None:
@@ -77,7 +70,6 @@ def _key_end_from_mask(attention_mask: torch.Tensor | None) -> torch.Tensor | No
 
 
 def _require_served(
-    module: Qwen4ExpTextAttention,
     hidden_states: torch.Tensor,
     cache: Cache | None,
 ) -> None:
@@ -111,45 +103,36 @@ def _qwen4_qsa_attention_forward(
     cache: Cache | None = None,
     **kwargs: Any,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    _require_served(self, hidden_states, cache)
+    _require_served(hidden_states, cache)
     key_end = _key_end_from_mask(attention_mask)
     if key_end is None:
         raise RuntimeError(
             "the Qwen4-Exp QSA kernels need the model's cumulative-count attention mask"
         )
 
-    # The model passes the full positions because the indexer needs them. The attention itself wants
-    # the current window. The kernel takes the gate-free output in the `o_proj` input layout, so the
-    # gate is applied here and nothing else changes relative to the module's own forward.
+    # The model passes the full positions because the indexer needs them. The attention itself
+    # wants the current window. `qsa_prep_attention_autograd` does the whole layer between the
+    # projections and `o_proj`: q/k RMSNorm, partial RoPE, the attention kernel, the gate and its
+    # backward, and the v/k transpose copies, with no extra passes over the tensors.
     current_length = hidden_states.shape[1]
     cos, sin = (value[:, -current_length:, :] for value in position_embeddings)
     input_shape = hidden_states.shape[:-1]
-    hidden_shape = (*input_shape, -1, self.head_dim)
+    q_proj_out = self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2)
+    k_proj_out = self.k_proj(hidden_states).view(*input_shape, -1, self.head_dim)
+    v_proj_out = self.v_proj(hidden_states).view(*input_shape, -1, self.head_dim)
 
-    query_states, gate = torch.chunk(
-        self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1
+    attention_output = qsa_prep_attention_autograd(
+        q_proj_out,
+        k_proj_out,
+        v_proj_out,
+        self.q_norm.weight,
+        self.k_norm.weight,
+        cos,
+        sin,
+        key_end,
+        float(self.q_norm.eps),
     )
-    gate = gate.reshape(*input_shape, -1)
-
-    query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
-    key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(
-        1, 2
-    )
-    value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-
-    query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
-
-    # The kernels take contiguous BHSD. The module's own path works on the transposed projection
-    # views, so the three tensors are copied once here rather than converted per operand.
-    query_states = query_states.contiguous()
-    key_states = key_states.contiguous()
-    value_states = value_states.contiguous()
-
-    attn_output = qwen4_exp_qsa_attention_autograd(
-        query_states, key_states, value_states, key_end
-    )
-    attn_output = attn_output * torch.sigmoid(gate)
-    return self.o_proj(attn_output), None
+    return self.o_proj(attention_output), None
 
 
 def reference_attention_output(
@@ -176,10 +159,10 @@ def _validate_qwen4_attention(name: str, module: Qwen4ExpTextAttention) -> None:
             f"Qwen4-Exp QSA attention {name!r} has head dim {module.head_dim}, "
             f"expected {EXPECTED_HEAD_DIM}."
         )
-    if module.num_key_value_groups != EXPECTED_QUERY_HEADS // EXPECTED_KV_HEADS:
+    if module.num_key_value_groups not in SUPPORTED_GROUP_SIZES:
         raise RuntimeError(
             f"Qwen4-Exp QSA attention {name!r} has {module.num_key_value_groups} query heads per "
-            f"KV head, expected {EXPECTED_QUERY_HEADS // EXPECTED_KV_HEADS}."
+            f"KV head, expected one of {sorted(SUPPORTED_GROUP_SIZES)}."
         )
     if float(module.attention_dropout) != 0.0:
         raise RuntimeError(

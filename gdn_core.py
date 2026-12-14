@@ -21,7 +21,7 @@ import triton.language as tl
 
 CHUNK_SIZE = 64
 # The gated norm tiles one token over a group of value heads, so the power-of-two group that divides
-# the head count is the widest contiguous run the token-major side can read. 16 heads is 4 KB.
+# the head count is the widest contiguous run the token-major side can read. 32 heads is 8 KB at D=128.
 NORM_MAX_HEADS_PER_GROUP = 32
 NORM_WARPS = 8
 # Token block of the deterministic `dw` partials (one slot per block, so the reduction order is fixed).
@@ -38,7 +38,6 @@ def _hm_compute_qk_kk_kernel(
     kk_ptr,
     T,
     NT: tl.constexpr,
-    H: tl.constexpr,
     K: tl.constexpr,
     BT: tl.constexpr,
     BK: tl.constexpr,
@@ -1209,8 +1208,6 @@ class _GdnCoreHeadMajorFunction(torch.autograd.Function):
         mask_t = bool(T % CHUNK_SIZE)
         device = q.device
 
-        g_cs = g
-
         qk = torch.empty(
             (B, H, NT, CHUNK_SIZE, CHUNK_SIZE), dtype=torch.float32, device=device
         )
@@ -1224,7 +1221,6 @@ class _GdnCoreHeadMajorFunction(torch.autograd.Function):
             kk,
             T,
             NT=NT,
-            H=H,
             K=K,
             BT=CHUNK_SIZE,
             BK=64,
@@ -1238,7 +1234,7 @@ class _GdnCoreHeadMajorFunction(torch.autograd.Function):
         )
         _hm_solve_from_kk_kernel[(NT, B * HV)](
             kk,
-            g_cs,
+            g,
             beta,
             A,
             T,
@@ -1258,7 +1254,7 @@ class _GdnCoreHeadMajorFunction(torch.autograd.Function):
             k,
             v,
             beta,
-            g_cs,
+            g,
             A,
             w,
             u,
@@ -1294,7 +1290,7 @@ class _GdnCoreHeadMajorFunction(torch.autograd.Function):
             k,
             w,
             u,
-            g_cs,
+            g,
             qk,
             o,
             h,
@@ -1315,13 +1311,13 @@ class _GdnCoreHeadMajorFunction(torch.autograd.Function):
         )
 
         if alloc_state:
-            ctx.save_for_backward(q, k, v, g_cs, beta, A, qk, h, w, v_new)
+            ctx.save_for_backward(q, k, v, g, beta, A, qk, h, w, v_new)
             ctx.scale = scale
         return o
 
     @staticmethod
     def backward(ctx, do: torch.Tensor):  # ty: ignore[incompatible-method-override]
-        q, k, v, g_cs, beta, A, qk, h, w, v_new = ctx.saved_tensors
+        q, k, v, g, beta, A, qk, h, w, v_new = ctx.saved_tensors
         scale = ctx.scale
 
         do = do.contiguous()
@@ -1337,7 +1333,7 @@ class _GdnCoreHeadMajorFunction(torch.autograd.Function):
             q,
             k,
             w,
-            g_cs,
+            g,
             qk,
             do,
             dh,
@@ -1367,7 +1363,7 @@ class _GdnCoreHeadMajorFunction(torch.autograd.Function):
             k,
             v,
             v_new,
-            g_cs,
+            g,
             beta,
             A,
             h,

@@ -118,7 +118,7 @@ The five forwards the Qwen3.8 audit runs as separate passes stay separate here f
 | Route prior | `qwen4-35b-learned` fitted, installed in both samplers and both AITER tables, and declared explicitly by the routed path. The prior is never inferred from a type or a shape |
 | AITER gmm/ptgmm entries | 54 exact keys measured (36 GMM, 18 PTGMM): 44 confirmed promotions over the `qwen-learned` seeds, median `1.087x`, largest `1.407x` |
 | FLA autotune table | Done: `_GDN_CONFIGS_32_VALUE_HEADS`, 16 entries, shared with Qwen3.6-35B-A3B (identical keys and 15/16 identical winners). The old 48-value-head table was rebuilt too: its entries no longer matched fla 0.6.1. Gate: 0 missing keys at B1/B4/B16 for all three families |
-| QSA launch tables | Keyed at 24 query heads. Re-screen at 16 |
+| QSA launch tables | Done for both `(24, 2)` and `(16, 2)`. Deterministic 5-GEMM backward and prep-kernel tuning deployed (`plan_qwen4_exp_qsa_forward.md`, `plan_qwen4_exp_qsa_backward.md`) |
 | Audit | New `audit_qwen4_35b_training_step.py` specified above. Architecture-owned passes shared, not copied |
 | Warm start from the Qwen3.6-35B-A3B adapter | Verified tensor-for-tensor compatible. Optional experiment |
 
@@ -379,7 +379,6 @@ The pass also found that the pre-existing 48-value-head table (Qwen3.8-Flash-Nex
 ## What is new at these shapes and worth measuring
 
 The families are the ones the Qwen3.8 plan already profiles. What changes is that three of them are at shapes no round has measured.
-- QSA attention at 16 query heads. The kernels are head-count parametric but the launch tables were screened at 24 heads and a group of 12. A group of 8 changes how many query heads share a K/V tile, and the 4096-wide output changes the `o_proj` input copy. Re-screen forward and backward at B1/B4/B16 with `~/tmp/test_no_unsloth/bench_qsa_forward.py` and `bench_qsa_backward.py`, then through `profile_qsa_attention_wiring.py`. The dQ `num_stages` regression the Qwen3.8 plan carries is re-decided here rather than inherited.
 - Hyper-connections at stream 8192 with a 2048-wide group. The group is now a power of two, so the fused norm kernel can drop the 4096-wide masked tile for an unmasked 2048 one. That is cheaper than the kernel it replaces rather than a straight port. The two projections are now packed (Q8_0 down, Q4_K up) instead of BF16, which changes the path, not just the size: the family's 26.8 GFLOP per application at 2560 hidden becomes 17.2 GFLOP at 2048, but it currently runs on the generic dequantize path.
 - Routed experts with three quant types in one step. The pair forward still launches twice because no fused HIP body exists for the new types, the recomputation replays the whole forward, and the AITER factors are 20 % cheaper because the routed rows are 20 % fewer. This family is 82 % of the resident bytes and will remain the largest single block.
 - PLE rows at 136 bytes. Same lookup count, more bytes per row. The prefetch is still what pays for it.
@@ -435,7 +434,7 @@ llama.cpp's own graph already takes the fused path (`build_qkvz` uses `wqkv_z` w
 - Profile and constants. `qwen4_exp_profiles.py`, the `profile=` parameter on every `configure_*`/`require_*`, the QSA/indexer/norm/HC/loss/router constants, and the `EXPECTED_FROZEN_MMQ = 0` acceptance. This is what makes `train_qwen4_35b.py` importable and patchable, and it gives the audit a loadable model.
 - PLE on disk for Q8_0. One geometry generalisation plus its tests, and then the step's I/O is measured rather than assumed.
 - The loader prepack. The kernels are done for both the routed and the dense paths. What is left is a post-load pass that prepacks the routed expert banks and releases the canonical buffers, the gate that unpacks and compares them, and one measurement of the step before and after to confirm that resident memory and the update time do not move. See "Prepacking at load".
-- Tuning at the new shapes. The QSA launches at 16 heads (the kernels are head-count parametric, but the tables were screened at 24 heads over a group of 12), and the AITER key-coverage gate that records every key the step asks and whether the table answered it. The `qwen4-35b-learned` AITER campaign and the 32-value-head FLA table are done, and so is the dispatch fix (inference layer deleted, prior a required argument). Nothing here changes an algorithm.
+- Tuning at the new shapes. The AITER key-coverage gate that records every key the step asks and whether the table answered it.
 - Audit. `audit_qwen4_35b_training_step.py` as a mirror of the Qwen3.8 audit with this checkpoint's constants and gate table, plus the `qwen4_exp_audit_passes.py` extraction both audits import. The extraction lands first, because it touches the accepted Qwen3.8 instrument, and its acceptance is a clean diff of that audit's report against `audit/accepted/qwen4_final_report.json`. Then the new audit runs, and its first warm-cache pass becomes the accepted baseline.
 - Then the Qwen3.8 plan's own open items at this geometry: physical B4 and B16 full updates, the hyper-connection elementwise chain, and the residual-stream injection arithmetic.
 
@@ -475,7 +474,7 @@ Do not reopen a standalone kernel without complete-boundary evidence, and do not
 - Profiles: `qwen4_exp_profiles.py` (new), imported by both trainers, both audits, the light profile, and every `require_*` gate.
 - Audit: `audit_qwen4_35b_training_step.py` (new, mirroring `audit_qwen4_exp_training_step.py`), `qwen4_exp_audit_passes.py` (new, the nine architecture-owned passes both audits import), `qwen4_exp_profiler.py`, `training_profiler.py`, `training_audit.py`.
 - Adapters: `qwen4_exp_lora.py` (pattern unchanged, gates profile-driven), `qwen4_exp_moe_lora.py` (prior selection), `fast_lora.py`, `fast_moe_lora.py` (shared, unchanged).
-- QSA: `qwen4_exp_attention.py`, `qwen4_exp_qsa_attention.py` (head count generalised, launch table selected by geometry), `qwen4_exp_qsa_gluon.py`. Plans: `plan_qwen4_exp_qsa_forward.md`, `plan_qwen4_exp_qsa_backward.md`, `plan_qwen4_exp_qsa_kv_owner_rewrite.md`.
+- QSA: `qwen4_exp_attention.py`, `qwen4_exp_qsa_attention.py` (head count generalised, launch table selected by geometry), `qwen4_exp_qsa_gluon.py`, `qwen4_exp_qsa_prep.py`. Plans: `plan_qwen4_exp_qsa_forward.md`, `plan_qwen4_exp_qsa_backward.md`.
 - GatedDeltaNet: `gdn_core.py` (the head-major core and gated norm), `gdn_fused_prep.py` (preparation and layer wiring), `gdn_tiled_value_heads.py` (the fused-source fix), `gdn_value_axis.py`, `gdn_stock_checkpoints.py`, `fla_tuning.py` (the baseline tables). Plans: `plan_qwen4_exp_gdn_forward.md` and `plan_qwen4_exp_gdn_backward.md`.
 - Hyper-connections and norms: `qwen4_exp_liger_hc.py`, `qwen4_exp_fused_norms.py`.
 - PLE table: `ple_disk_residency.py` (block geometry from `GGML_BLOCK`), with `test_ple_disk_residency.py`.

@@ -27,7 +27,7 @@ from gdn_core import (
     rms_norm_gated_head_major,
 )
 from gdn_core import report as gdn_core_report
-from gdn_tiled_value_heads import record_tiled_broadcast
+from gdn_tiled_value_heads import record_tiled_convention
 from module_patching import (
     ModulePatchSpec,
     patch_module_forwards,
@@ -733,9 +733,6 @@ class _GdnPrepFunction(torch.autograd.Function):
             None,
             None,
             None,
-            None,
-            None,
-            None,
         )
 
 
@@ -867,7 +864,7 @@ def fused_preparation_forward(
     # No `q`/`k` tensor is broadcast: the core indexes key head `i_hv % H`, which is the arithmetic
     # the tiled broadcast performed. The record states that this layer serves the file's tiled
     # value-head order, which is what the `out_proj` weights are stored in.
-    record_tiled_broadcast(self)
+    record_tiled_convention(self)
     core_attn_out = gdn_core_head_major(query, key, value, g, beta)
     core_attn_out = rms_norm_gated_head_major(
         core_attn_out,

@@ -11,7 +11,6 @@ import pytest
 import torch
 
 from qwen4_exp_qsa_attention import (
-    _BACKWARD_CONFIGS,
     _FORWARD_CONFIGS,
     _GROUP_SIZE,
     _HEAD_DIM,
@@ -32,11 +31,16 @@ _COSINE_FLOOR = 0.99999
 _LSE_RMSE_LIMIT = 1e-4
 
 
-def _inputs(batch: int, seed: int = 7, key_end: torch.Tensor | None = None):
+def _inputs(
+    batch: int,
+    seed: int = 7,
+    key_end: torch.Tensor | None = None,
+    heads: int = _QUERY_HEADS,
+):
     generator = torch.Generator(device="cuda").manual_seed(seed)
     query = torch.randn(
         batch,
-        _QUERY_HEADS,
+        heads,
         _SEQUENCE_LENGTH,
         _HEAD_DIM,
         dtype=torch.bfloat16,
@@ -64,7 +68,7 @@ def _inputs(batch: int, seed: int = 7, key_end: torch.Tensor | None = None):
     gate = torch.randn(
         batch,
         _SEQUENCE_LENGTH,
-        _QUERY_FEATURES,
+        heads * _HEAD_DIM,
         dtype=torch.bfloat16,
         device="cuda",
         generator=generator,
@@ -90,9 +94,13 @@ def _relative_metrics(
 
 
 def _check(
-    batch: int, key_end: torch.Tensor, apply_gate: bool = False, row_indices=None
+    batch: int,
+    key_end: torch.Tensor,
+    apply_gate: bool = False,
+    row_indices=None,
+    heads: int = _QUERY_HEADS,
 ) -> None:
-    query, key, value, full_gate, _ = _inputs(batch, key_end=key_end)
+    query, key, value, full_gate, _ = _inputs(batch, key_end=key_end, heads=heads)
     gate = full_gate if apply_gate else None
     output, lse = qwen4_exp_qsa_attention(query, key, value, gate=gate, key_end=key_end)
     reference, reference_lse = _reference_qsa_attention_fp32(
@@ -212,11 +220,13 @@ def test_qsa_attention_configuration_is_complete() -> None:
 def _eager_attention(query, key, value, key_end):
     """Differentiable eager reference, the pattern the model uses outside the QSA layer."""
     batch, heads, sequence, head_dim = query.shape
+    kv_heads = key.shape[1]
+    group_size = heads // kv_heads
     repeated_key = key[:, :, None].expand(
-        batch, _KV_HEADS, _GROUP_SIZE, sequence, head_dim
+        batch, kv_heads, group_size, sequence, head_dim
     )
     repeated_value = value[:, :, None].expand(
-        batch, _KV_HEADS, _GROUP_SIZE, sequence, head_dim
+        batch, kv_heads, group_size, sequence, head_dim
     )
     repeated_key = repeated_key.reshape(batch, heads, sequence, head_dim)
     repeated_value = repeated_value.reshape(batch, heads, sequence, head_dim)
@@ -287,50 +297,7 @@ def _check_gradients(batch: int, key_end_value: int = _SEQUENCE_LENGTH) -> None:
         assert cosine >= 0.9999, f"{name} cosine {cosine} | {stats}"
 
 
-def _gluon_and_triton_owners(batch: int, key_end_value: int):
-    """Run the backward twice: once with the Gluon dK/dV owner, once with the Triton one.
-
-    Passing a `dkdv_override` selects the Triton owner, which is otherwise kept only for reference.
-    """
-    key_end = torch.full((batch,), key_end_value, dtype=torch.int32, device="cuda")
-    query, key, value, _, _ = _inputs(batch, seed=11, key_end=key_end)
-    output, softmax_lse = _qsa_forward(query, key, value, None, key_end)
-    grad_output = torch.randn(
-        batch, _SEQUENCE_LENGTH, _QUERY_FEATURES, dtype=torch.bfloat16, device="cuda"
-    ) / math.sqrt(_HEAD_DIM)
-    grad_output[:, key_end_value:] = 0
-    gluon = _qsa_backward(query, key, value, output, grad_output, softmax_lse, key_end)
-    triton = _qsa_backward(
-        query,
-        key,
-        value,
-        output,
-        grad_output,
-        softmax_lse,
-        key_end,
-        dkdv_override=dict(_BACKWARD_CONFIGS[batch]["dkdv"]),
-    )
-    return key_end_value, gluon, triton
-
-
-def test_qsa_backward_gluon_owner_matches_triton() -> None:
-    """The Gluon dK/dV owner replaces the Triton one, so the two must produce the same gradients."""
-    _, gluon, triton = _gluon_and_triton_owners(4, _SEQUENCE_LENGTH)
-    for name, got, want in zip(("dQ", "dK", "dV"), gluon[:3], triton[:3]):
-        difference = (got.float() - want.float()).abs().max()
-        assert difference <= 1e-4, f"{name} differs by {float(difference)}"
-
-
-def test_qsa_backward_gluon_owner_handles_padding() -> None:
-    """With right padding the two owners must still agree, padded rows included."""
-    _key_end_value, gluon, triton = _gluon_and_triton_owners(1, 1234)
-    for name, got, want in zip(("dQ", "dK", "dV"), gluon[:3], triton[:3]):
-        difference = (got.float() - want.float()).abs().max()
-        assert difference <= 1e-4, f"{name} differs by {float(difference)}"
-
-
-@pytest.mark.parametrize("triton_owner", [False, True])
-def test_qsa_backward_padding_rows_are_zero(triton_owner: bool) -> None:
+def test_qsa_backward_padding_rows_are_zero() -> None:
     """Padded positions leave the backward as zeros, not as recycled allocation.
 
     The dK/dV owners hold exactly zero for keys past `key_end`, and the outputs arrive uninitialized,
@@ -348,28 +315,11 @@ def test_qsa_backward_padding_rows_are_zero(triton_owner: bool) -> None:
     upstream = torch.randn(
         4, _SEQUENCE_LENGTH, _QUERY_FEATURES, dtype=torch.bfloat16, device="cuda"
     )
-    override = dict(_BACKWARD_CONFIGS[4]["dkdv"]) if triton_owner else None
-    _qsa_backward(
-        query,
-        key,
-        value,
-        full_output,
-        upstream,
-        full_lse,
-        full_key_end,
-        dkdv_override=override,
-    )
+    _qsa_backward(query, key, value, full_output, upstream, full_lse, full_key_end)
     upstream = upstream.clone()
     upstream[:, key_end_value:] = 0
     dquery, dkey, dvalue, _ = _qsa_backward(
-        query,
-        key,
-        value,
-        output,
-        upstream,
-        softmax_lse,
-        key_end,
-        dkdv_override=override,
+        query, key, value, output, upstream, softmax_lse, key_end
     )
     padding = (slice(None), slice(None), slice(key_end_value, None), slice(None))
     for name, gradient in (("dQ", dquery), ("dK", dkey), ("dV", dvalue)):
@@ -389,3 +339,55 @@ def test_qsa_backward_covers_every_configured_batch() -> None:
 @pytest.mark.parametrize("key_end_value", [1234, 2000])
 def test_qsa_backward_handles_padding(key_end_value: int) -> None:
     _check_gradients(1, key_end_value)
+
+
+@pytest.mark.parametrize("heads", [16, 24])
+def test_qsa_forward_serves_both_geometries(heads: int) -> None:
+    """Qwen3.8-Flash-Next (24 query heads) and Qwen4-35B-A3B (16) share the same kernels."""
+    key_end = torch.full((1,), _SEQUENCE_LENGTH, device="cuda", dtype=torch.int32)
+    rows = torch.cat(
+        [
+            torch.arange(0, 128, device="cuda"),
+            torch.arange(_SEQUENCE_LENGTH - 128, _SEQUENCE_LENGTH, device="cuda"),
+        ]
+    )
+    _check(1, key_end=key_end, row_indices=rows, heads=heads)
+
+
+@pytest.mark.parametrize("heads", [16, 24])
+def test_qsa_backward_serves_both_geometries(heads: int) -> None:
+    key_end_value = 1234
+    key_end = torch.full((1,), key_end_value, dtype=torch.int32, device="cuda")
+    query, key, value, _, _ = _inputs(1, seed=11, key_end=key_end, heads=heads)
+    grad_output = torch.randn(
+        1, _SEQUENCE_LENGTH, heads * _HEAD_DIM, dtype=torch.bfloat16, device="cuda"
+    ) / math.sqrt(_HEAD_DIM)
+    grad_output[:, key_end_value:] = 0
+    kernel_inputs = (
+        query.clone().requires_grad_(True),
+        key.clone().requires_grad_(True),
+        value.clone().requires_grad_(True),
+    )
+    reference_inputs = (
+        query.clone().requires_grad_(True),
+        key.clone().requires_grad_(True),
+        value.clone().requires_grad_(True),
+    )
+    kernel_grads = _gradients(
+        qwen4_exp_qsa_attention_autograd(*kernel_inputs),
+        *kernel_inputs,
+        key_end,
+        grad_output,
+    )
+    reference_grads = _gradients(
+        _eager_attention(*reference_inputs, key_end),
+        *reference_inputs,
+        key_end,
+        grad_output.float(),
+    )
+    for name, kernel_grad, reference_grad in zip(
+        ("dQ", "dK", "dV"), kernel_grads, reference_grads
+    ):
+        rmse, cosine = _relative_metrics(kernel_grad, reference_grad)
+        assert rmse <= 0.006, f"{name} RMSE {rmse}"
+        assert cosine >= 0.9999, f"{name} cosine {cosine}"

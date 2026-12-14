@@ -3,9 +3,10 @@
 The GGUF file stores every value-indexed tensor with value heads outer and key heads inner, the order
 llama.cpp's graph consumes. transformers' converter reorders it into the grouped layout, which would
 force a per-call gather in the one tensor that consumes the axis. This module wraps that conversion so
-the reorder is skipped, and pairs value head `i_hv` with key head `i_hv % H`, expanding the query and
-key inputs while a layer forward runs. Every other operation on the axis is per head, so nothing else
-changes. `in_proj_a` and `in_proj_b` keep the compiled-dequant base.
+the reorder is skipped. In the deployed single path `gdn_fused_prep` and `gdn_core_head_major` pair
+value head `i_hv` with key head `i_hv % H` directly without broadcasting. The wrappers on the model
+classes and kernel entry points remain for the unpatched reference path used by the correctness tests.
+`in_proj_a` and `in_proj_b` keep the compiled-dequant base.
 
 The tiled order is a training-time choice and must not leak into checkpoints, which is what
 `gdn_stock_checkpoints` owns. The module patches classes, the two kernel entry points and one loader
@@ -40,10 +41,10 @@ _VALUE_REORDER_TYPES = (TiledToGroupedRows, TiledToGroupedInputs)
 # moved on, and the layout decision has to be revisited.
 _EXPECTED_VALUE_REORDERS = 8
 _GDN_TYPES = (Qwen4ExpTextGatedDeltaNet, Qwen3_5MoeGatedDeltaNet)
-# The kernels read `num_v_heads // num_k_heads` from their shape arguments and pair a value head with
-# key head `value_head // groups` (the grouped convention). The tiled order pairs it with
-# `value_head % num_key_heads`, so the expansion is done before the kernel and both sides see the
-# same head count. They are module globals looked up at call time by the layer forwards.
+# The native model kernels read `num_v_heads // num_k_heads` and pair a value head with key head
+# `value_head // groups` (grouped convention), so the unpatched reference path needs the tiled
+# expansion before the kernel. The fused single path does not broadcast: it indexes `value_head % H`
+# in `gdn_core`. These module globals are looked up at call time by the native layer forwards.
 _GDN_MODULES = (modeling_qwen4_exp, modeling_qwen3_5_moe)
 _KERNEL_NAMES = ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule")
 _SUBJECT = "GatedDeltaNet value-head layout"
@@ -174,12 +175,11 @@ def configure_tiled_value_heads() -> dict[str, Any]:
     return report()
 
 
-def record_tiled_broadcast(module: torch.nn.Module) -> None:
-    """Record a tiled key-head broadcast produced outside the kernel wrapper.
+def record_tiled_convention(module: torch.nn.Module) -> None:
+    """Record a layer that consumes the tiled value-head convention without a broadcast.
 
-    The fused preparation builds the broadcast itself, in the same tiled order the kernel wrapper
-    produces, so the inventory gate that counts which layers took the tiled convention has to be told
-    about it.
+    The fused preparation and `gdn_core_head_major` index key head `i_hv % H` directly, so the
+    inventory gate that counts which layers ran under the tiled convention has to be told about it.
     """
 
     _STATE["layers"].add(module)
