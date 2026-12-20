@@ -527,9 +527,11 @@ def _hm_fwd_ho_qk_kernel(
             tl.float32
         )
         b_A = tl.where(
-            m_A, b_QK * tl.exp2(tl.where(m_A, b_g[:, None] - b_g[None, :], 0.0)), 0.0
+            m_A,
+            b_QK * tl.exp2(tl.where(m_A, b_g[:, None] - b_g[None, :], 0.0)) * scale,
+            0.0,
         ).to(tl.bfloat16)
-        b_o = (b_o + tl.dot(b_A, b_v_new)) * scale
+        b_o = b_o * scale + tl.dot(b_A, b_v_new)
         if MASK_T:
             tl.store(
                 o_head + (t0 + o_t)[:, None] * V + o_v[None, :],
