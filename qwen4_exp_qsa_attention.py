@@ -182,16 +182,22 @@ def qwen4_exp_qsa_attention(
     return _qsa_forward(query, key, value, gate, key_end)
 
 
-def qwen4_exp_qsa_attention_configuration() -> dict[str, Any]:
+def qwen4_exp_qsa_attention_configuration(
+    query_heads: int = _QUERY_HEADS,
+) -> dict[str, Any]:
     """The contract these kernels claim, for inventory and completeness checks."""
+    if query_heads not in _SUPPORTED_QUERY_HEADS:
+        raise ValueError(
+            f"query heads {query_heads} is not one of {sorted(_SUPPORTED_QUERY_HEADS)}"
+        )
     return {
         "batches": sorted(_SUPPORTED_BATCHES),
         "sequence_length": _SEQUENCE_LENGTH,
-        "query_heads": _QUERY_HEADS,
+        "query_heads": query_heads,
         "supported_query_heads": sorted(_SUPPORTED_QUERY_HEADS),
         "kv_heads": _KV_HEADS,
         "head_dim": _HEAD_DIM,
-        "group_size": _GROUP_SIZE,
+        "group_size": query_heads // _KV_HEADS,
         "scale": _SOFTMAX_SCALE,
         "dtype": "bfloat16",
         "configs": {batch: dict(config) for batch, config in _FORWARD_CONFIGS.items()},

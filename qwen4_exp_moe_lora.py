@@ -3,16 +3,19 @@
 `fast_moe_lora.py` owns the shared routed-expert adapter: routing plan, route gather, one
 full-cover `group_sizes` vector, gate/up and down factor families through AITER `gmm`, factor
 gradients through AITER `ptgmm`, and the route combine. The frozen base projections are its
-default grouped-MMQ entry points, and this checkpoint is served by them: all 144 routed-expert
-tensors are `Q2_0`, which `torch_ggml_ops` deploys for the gate/up pair, the down projection, and
-both input gradients at the physical route counts 20480, 81920, and 327680.
+default grouped-MMQ entry points, or the prepacked MMB entry points when the checkpoint's routed
+banks were converted with `mmb_prepack.configure_mmb_prepack()` (`Qwen4-35B-A3B`, whose IQ2_XS and
+IQ3_XXS experts have no grouped-MMQ decode. All six routed `(operation, quant_type)` combinations
+are deployed for MMB at 16384 / 65536 / 262144 rows).
 
 This module therefore only declares what is Qwen4-Exp-specific:
 - the experts implementation name, registered on the model so `GgufExperts` dispatches here,
-- the `qwen3.8-learned` prior, which selects the measured AITER entries of `moe_gmm_configs.py`
-  for the fitted 512-expert top-10 route law of this checkpoint.
+- the expert prior, which selects the measured AITER entries of `moe_gmm_configs.py` for the
+  fitted route law of this checkpoint (`qwen3.8-learned` or `qwen4-35b-learned`),
 - the regex-excluding target pattern this architecture is registered with, which the shared
-  registration does not accept as a string.
+  registration does not accept as a string,
+- and the profile check that a checkpoint trained on MMB has its banks prepacked before the
+  wrapper is built, so a forgotten prepack cannot silently run grouped MMQ on some layers.
 """
 
 from typing import Any, cast
@@ -27,6 +30,8 @@ from fast_moe_lora import (
     _ExpertLoraWeights,
     gguf_mmq_aiter_lora_forward,
 )
+from mmb_prepack import MMB_PREPACKED_ATTRIBUTE
+from qwen4_exp_profiles import QWEN38_FLASH_NEXT, Qwen4ExpProfile
 
 QWEN4_EXP_EXPERTS_IMPLEMENTATION = "qwen4_exp_gguf_mmq_aiter_lora"
 _GGUF_EXPERTS_TYPE = cast(type[Any], GgufExperts)
@@ -84,13 +89,15 @@ def register_qwen4_exp_moe_lora(
     model: torch.nn.Module,
     *,
     expert_prior: str,
+    profile: Qwen4ExpProfile = QWEN38_FLASH_NEXT,
 ) -> LoraConfig:
     """Register the grouped-MMQ expert backend and bind one routed law.
 
     The law is declared by the checkpoint's owner, never inferred: Qwen3.8-Flash-Next passes
     `qwen3.8-learned` and Qwen4-35B-A3B passes `qwen4-35b-learned`. Both are 256- or 512-expert
     top-k laws of `expert_distribution_prior.py`, and the prior selects the exact-target GMM and PTGMM
-    entries of `moe_gmm_configs.py`.
+    entries of `moe_gmm_configs.py`. A profile that runs its routed banks on MMB requires them to
+    be prepacked already. `configure_mmb_prepack` is the only thing that sets that flag.
     """
 
     register = getattr(lora_config, "_register_custom_module", None)
@@ -118,6 +125,14 @@ def register_qwen4_exp_moe_lora(
     # The prior selects the exact-target GMM and PTGMM entries of moe_gmm_configs.py.
     for module in model.modules():
         if isinstance(module, _GGUF_EXPERTS_TYPE):
+            if profile.routed_experts_mmb and not module.__dict__.get(
+                MMB_PREPACKED_ATTRIBUTE, False
+            ):
+                raise RuntimeError(
+                    f"{profile.name} runs its routed experts on prepacked MMB kernels, but "
+                    "this expert module is not prepacked. Call configure_mmb_prepack() "
+                    "after loading the checkpoint and before injecting adapters."
+                )
             module.__dict__["_aiter_expert_prior"] = expert_prior
     register({GgufExperts: Qwen4ExpGgufMoeLora})
     return lora_config

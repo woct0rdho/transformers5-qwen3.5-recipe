@@ -3,9 +3,11 @@
 The frozen LM head remains in its authoritative GGUF representation. The shared
 `packed_liger_loss` module owns the chunked Q8_1 MMQ, the in-place Liger
 cross-entropy, the packed logical input Jacobian, and the scoped-forward
-contract. This module owns the Qwen4-Exp entry points and its validated
-constants (hidden size 2560, Q5_K head, 256-row chunks, which `torch_ggml_ops`
-deploys for the forward and for the split-contraction input gradient).
+contract. This module owns the Qwen4-Exp entry points and the profile-resolved
+constants (the Q5_K head, the 256-row chunks, and the hidden size the head must
+match: 2560 for `Qwen3.8-Flash-Next`, 2048 for `Qwen4-35B-A3B`), which
+`torch_ggml_ops` deploys for the forward and for the split-contraction input
+gradient.
 
 Training therefore never materializes the `[rows, 248320]` logits tensor, the
 head's logical BF16 matrix, or an FP32 cross-entropy upcast. `logits` only
@@ -13,6 +15,7 @@ appears when a forward runs without labels, and that path keeps the head's own
 forward.
 """
 
+from functools import partial
 from types import MethodType
 from typing import cast
 
@@ -21,6 +24,10 @@ from liger_kernel.transformers.model.output_classes import (
     LigerMoeCausalLMOutputWithPast,
 )
 from transformers.cache_utils import Cache
+from transformers.integrations.gguf.dequant import GGML_NAME
+from transformers.integrations.gguf.gguf_quantized_parameter import (
+    GgufQuantizedParameter,
+)
 from transformers.integrations.gguf.modules import GgufLinear
 from transformers.modeling_outputs import MoeModelOutputWithPast
 from transformers.models.qwen4_exp.modeling_qwen4_exp import (
@@ -35,13 +42,24 @@ from packed_liger_loss import (
     packed_q8_liger_for_causal_lm_loss,
     scoped_packed_causal_lm_loss,
 )
+from qwen4_exp_profiles import QWEN38_FLASH_NEXT, Qwen4ExpProfile
 
 _PACKED_LM_HEAD_CHUNK_SIZE = 256
-_PACKED_LM_HEAD_QUANT_TYPE = 13
-_PACKED_LM_HEAD_QUANT_NAME = "Q5_K"
-_PACKED_LM_HEAD_LOSS_NAME = "Packed Qwen4-Exp Q5_K LM-head loss"
-_PACKED_LM_HEAD_HIDDEN_SIZE = 2560
+# The `Qwen3.8-Flash-Next` values, kept as names. The loss reads them from the profile bound by
+# `apply_qwen4_exp_liger_fused_linear_cross_entropy`. Both checkpoints have a Q5_K head.
+_PACKED_LM_HEAD_QUANT_TYPE = QWEN38_FLASH_NEXT.lm_head_quant_type
+_PACKED_LM_HEAD_QUANT_NAME = GGML_NAME[_PACKED_LM_HEAD_QUANT_TYPE]
+_PACKED_LM_HEAD_LOSS_NAME = (
+    f"Packed Qwen4-Exp {_PACKED_LM_HEAD_QUANT_NAME} LM-head loss"
+)
+_PACKED_LM_HEAD_HIDDEN_SIZE = QWEN38_FLASH_NEXT.hidden_size
 _PATCH_MARKER = "_patched_qwen4_exp_liger_loss"
+_PROFILE_ATTRIBUTE = "_qwen4_exp_liger_loss_profile"
+
+
+def _loss_name(profile: Qwen4ExpProfile) -> str:
+    name = GGML_NAME.get(profile.lm_head_quant_type, str(profile.lm_head_quant_type))
+    return f"Packed Qwen4-Exp {name} LM-head loss"
 
 
 def _packed_q8_liger_for_causal_lm_loss(
@@ -49,6 +67,8 @@ def _packed_q8_liger_for_causal_lm_loss(
     lm_head: GgufLinear,
     labels: torch.Tensor,
     hidden_size: int,
+    *,
+    profile: Qwen4ExpProfile = QWEN38_FLASH_NEXT,
     num_items_in_batch: int | torch.Tensor | None = None,
     ignore_index: int = -100,
     shift_labels: torch.Tensor | None = None,
@@ -63,10 +83,12 @@ def _packed_q8_liger_for_causal_lm_loss(
         labels,
         hidden_size=hidden_size,
         chunk_size=_PACKED_LM_HEAD_CHUNK_SIZE,
-        expected_quant_type=_PACKED_LM_HEAD_QUANT_TYPE,
-        quant_name=_PACKED_LM_HEAD_QUANT_NAME,
-        loss_name=_PACKED_LM_HEAD_LOSS_NAME,
-        expected_hidden_size=_PACKED_LM_HEAD_HIDDEN_SIZE,
+        expected_quant_type=profile.lm_head_quant_type,
+        quant_name=GGML_NAME.get(
+            profile.lm_head_quant_type, str(profile.lm_head_quant_type)
+        ),
+        loss_name=_loss_name(profile),
+        expected_hidden_size=profile.hidden_size,
         num_items_in_batch=num_items_in_batch,
         ignore_index=ignore_index,
         shift_labels=shift_labels,
@@ -100,6 +122,10 @@ def qwen4_exp_liger_lce_forward(
         if output_router_logits is not None
         else self.config.output_router_logits
     )
+    profile = cast(
+        Qwen4ExpProfile,
+        self.__dict__.get(_PROFILE_ATTRIBUTE, QWEN38_FLASH_NEXT),
+    )
 
     outputs: MoeModelOutputWithPast = self.model(
         input_ids=input_ids,
@@ -119,7 +145,7 @@ def qwen4_exp_liger_lce_forward(
         shift_labels=shift_labels,
         logits_to_keep=logits_to_keep,
         skip_logits=skip_logits,
-        packed_loss=_packed_q8_liger_for_causal_lm_loss,
+        packed_loss=partial(_packed_q8_liger_for_causal_lm_loss, profile=profile),
         loss_kwargs=kwargs,
     )
 
@@ -151,6 +177,8 @@ def qwen4_exp_liger_lce_forward(
 
 def apply_qwen4_exp_liger_fused_linear_cross_entropy(
     model: torch.nn.Module,
+    *,
+    profile: Qwen4ExpProfile = QWEN38_FLASH_NEXT,
 ) -> Qwen4ExpForCausalLM:
     """Patch one loaded text model with the GGUF-aware packed Q5_K loss forward."""
 
@@ -165,6 +193,24 @@ def apply_qwen4_exp_liger_fused_linear_cross_entropy(
         raise TypeError(
             f"Packed Qwen4-Exp LM-head loss requires GgufLinear, got {type(target.lm_head).__name__}."
         )
+    weight = target.lm_head.weight
+    if not isinstance(weight, GgufQuantizedParameter):
+        raise TypeError(
+            "Packed Qwen4-Exp LM-head loss requires a GGUF-quantized head, got "
+            f"{type(weight).__name__}."
+        )
+    if int(weight.quant_type) != profile.lm_head_quant_type:
+        raise RuntimeError(
+            f"Packed Qwen4-Exp LM-head loss for {profile.name} requires "
+            f"{GGML_NAME.get(profile.lm_head_quant_type, profile.lm_head_quant_type)}, got "
+            f"{GGML_NAME.get(int(weight.quant_type), int(weight.quant_type))}."
+        )
+    if int(target.lm_head.in_features) != profile.hidden_size:
+        raise RuntimeError(
+            f"Packed Qwen4-Exp LM-head loss for {profile.name} requires in_features "
+            f"{profile.hidden_size}, got {target.lm_head.in_features}."
+        )
+    target.__dict__[_PROFILE_ATTRIBUTE] = profile
     if getattr(target, _PATCH_MARKER, False):
         return target
     target.forward = MethodType(qwen4_exp_liger_lce_forward, target)

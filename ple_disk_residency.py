@@ -1,9 +1,16 @@
 """Keep the PLE n-gram table in the GGUF file and gather its rows per forward.
 
-The PLE table is 26.82 GiB of the checkpoint's 61.85 GiB for a single embedding site, and a forward reads
-sixteen 90-byte rows per token. The payload therefore never needs to be resident: what a forward consumes is
-a few MiB of rows, which this module reads from the file, uploads, and dequantizes with the same kernel the
-resident path uses, so the values are identical to it by construction.
+The PLE table is the largest single tensor of a `qwen4exp` checkpoint - 26.82 GiB of the 61.85 GiB
+`Qwen3.8-Flash-Next` payload as IQ4_NL, 20.27 GiB of the 10.60 GiB `Qwen4-35B-A3B` payload as Q8_0 -
+and a forward reads sixteen rows per token. The payload therefore never needs to be resident: what a
+forward consumes is a few MiB of rows, which this module reads from the file, uploads, and dequantizes
+with the same kernel the resident path uses, so the values are identical to it by construction.
+
+The table's quantized block geometry is read from the checkpoint header through
+`transformers.integrations.gguf.dequant.GGML_BLOCK` rather than fixed to one ggml type: the reader,
+the hooks, the n-gram arithmetic, the prefetch and the placeholder all key off `row_bytes`, so the
+same path serves the IQ4_NL table (90-byte rows of 32-value blocks) and the Q8_0 table (136-byte rows
+of the same blocks).
 
 What is kept where:
 - the payload stays in the GGUF file. A hook on the GGUF quantizer's state dict replaces the tensor with an
@@ -33,7 +40,6 @@ Every access fails closed: an unexpected tensor shape or type, a table that stil
 outside the table, and a duplicate row id in one lookup all raise rather than serve the wrong bytes.
 """
 
-import contextlib
 import hashlib
 import os
 import threading
@@ -46,6 +52,7 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+from transformers.integrations.gguf.dequant import GGML_BLOCK, GGML_NAME
 from transformers.integrations.gguf.gguf_quantized_parameter import (
     GgufQuantizedParameter,
 )
@@ -56,6 +63,8 @@ from transformers.quantizers.quantizer_gguf import GgufHfQuantizer
 from module_patching import ModulePatchSpec, patch_module_forwards
 
 GGUF_TENSOR = "per_layer_token_embd.weight"
+# The default table geometry: IQ4_NL (32 values in 18 bytes), the table `Qwen3.8-Flash-Next` ships.
+# The reader takes the real type from the header. These are the values the tests build with.
 GGUF_QUANT_TYPE = 20  # IQ4_NL
 BLOCK_ELEMENTS = 32
 BLOCK_BYTES = 18
@@ -98,14 +107,23 @@ class PleTableGeometry:
     ) -> "PleTableGeometry":
         for info in header.tensors:
             if info.name == tensor:
-                if info.ggml_type != GGUF_QUANT_TYPE:
+                if info.ggml_type not in GGML_BLOCK:
                     raise PleDiskError(
-                        f"{tensor} is GGML type {info.ggml_type}, expected {GGUF_QUANT_TYPE} (IQ4_NL)"
+                        f"{tensor} is GGML type {info.ggml_type}, which has no dequantizer"
                     )
+                block_elements, block_bytes = GGML_BLOCK[info.ggml_type]
                 columns = int(info.shape[-1])
-                if columns % BLOCK_ELEMENTS:
+                if columns % block_elements:
                     raise PleDiskError(
-                        f"{tensor} has {columns} columns, not whole IQ4_NL blocks"
+                        f"{tensor} has {columns} columns, not whole "
+                        f"{GGML_NAME[info.ggml_type]} blocks of {block_elements}"
+                    )
+                rows = int(info.shape[0])
+                row_bytes = columns // block_elements * block_bytes
+                if int(info.nbytes) != rows * row_bytes:
+                    raise PleDiskError(
+                        f"{tensor} stores {info.nbytes} bytes, expected {rows} rows of "
+                        f"{row_bytes} for {GGML_NAME[info.ggml_type]}"
                     )
                 # A merged split header holds tensors from several files. The table's own file is the one
                 # the reader must open.
@@ -120,9 +138,10 @@ class PleTableGeometry:
                     path=path,
                     offset=int(data_start + info.offset),
                     nbytes=int(info.nbytes),
-                    rows=int(info.shape[0]),
+                    rows=rows,
                     columns=columns,
-                    row_bytes=columns // BLOCK_ELEMENTS * BLOCK_BYTES,
+                    row_bytes=row_bytes,
+                    ggml_type=int(info.ggml_type),
                 )
         raise PleDiskError(f"{tensor} is not in {header.path}")
 
@@ -160,10 +179,13 @@ class PleRowReader:
             self._fd = -1
 
     def __del__(self) -> None:
-        # Closing is best effort here: an already-closed descriptor and a pool that is shutting down with
-        # the interpreter both raise, and neither is worth reporting from a finalizer.
-        with contextlib.suppress(OSError, RuntimeError):
+        # Closing is best effort here: an already-closed descriptor, a pool that is shutting down with
+        # the interpreter, and a module global the interpreter has already cleared all raise, and none of
+        # them is worth reporting from a finalizer.
+        try:
             self.close()
+        except (AttributeError, OSError, RuntimeError):
+            pass
 
     def _staging(self, rows: int) -> torch.Tensor:
         """A buffer for the gathered rows: pinned while they fit the staging limit."""
@@ -502,18 +524,74 @@ def disk_state() -> PleDiskState | None:
     return _STATE["state"]
 
 
-def placeholder_for(geometry: PleTableGeometry) -> torch.nn.Parameter:
+class PleTablePlaceholder(torch.nn.Parameter):
     """The parameter the loader installs: the table's geometry, no payload.
 
-    A plain uint8 parameter of zero rows, deliberately not a `GgufQuantizedParameter`: the packed class
-    validates its payload against `logical_shape` whenever it is rebuilt, and the loader rebuilds it with
-    `.to(device=...)`, so an empty payload cannot carry the table's shape through the load. The loader
-    compares `logical_shape` when it is present and nothing when it is not, so the placeholder stays plain
-    and the geometry lives here, where the gather and the audit's identity check read it.
+    A uint8 parameter of zero rows, deliberately not a `GgufQuantizedParameter`: the packed class
+    validates its payload against `logical_shape` whenever it is rebuilt, and the loader rebuilds it
+    with `.to(device=...)`, so an empty payload cannot carry the table's shape through the load. The
+    loader compares `logical_shape` when it is present instead of the physical shape, so this
+    placeholder exposes the table's logical shape as an attribute and keeps it across the device
+    transfer, while the payload stays empty. `isinstance(weight, GgufQuantizedParameter)` is false, so
+    the inventories count the table where the audit adds it from the geometry, not as a payload.
     """
-    return torch.nn.Parameter(
-        torch.empty((0, geometry.row_bytes), dtype=torch.uint8), requires_grad=False
-    )
+
+    _logical_shape: tuple[int, int]
+
+    def __new__(cls, geometry: PleTableGeometry):
+        data = torch.empty((0, geometry.row_bytes), dtype=torch.uint8)
+        instance = torch.Tensor._make_subclass(cls, data, require_grad=False)
+        instance._logical_shape = (geometry.rows, geometry.columns)
+        return instance
+
+    def __init__(self, geometry: PleTableGeometry):
+        # Construction happens in `__new__`. This signature is for static type checkers.
+        pass
+
+    @property
+    def logical_shape(self) -> tuple[int, int]:
+        return self._logical_shape
+
+    def _new_with_payload(self, payload: torch.Tensor) -> "PleTablePlaceholder":
+        instance = torch.Tensor._make_subclass(type(self), payload, require_grad=False)
+        instance._logical_shape = self._logical_shape
+        return instance
+
+    def to(self, *args, **kwargs):
+        kwargs = dict(kwargs)
+        copy_storage = kwargs.pop("copy", False)
+        device, _, non_blocking, memory_format = torch._C._nn._parse_to(*args, **kwargs)
+        if device is not None and device.type == "meta":
+            raise PleDiskError(
+                "the disk-backed PLE placeholder cannot move to the meta device"
+            )
+        to_kwargs = {
+            "device": device,
+            "dtype": self.dtype,
+            "non_blocking": non_blocking,
+            "copy": copy_storage,
+        }
+        if memory_format is not None:
+            to_kwargs["memory_format"] = memory_format
+        payload = self.as_subclass(torch.Tensor).to(**to_kwargs)
+        return self._new_with_payload(payload)
+
+    def cpu(self, memory_format=torch.preserve_format):
+        return self.to(device="cpu", memory_format=memory_format)
+
+    def cuda(
+        self, device=None, non_blocking=False, memory_format=torch.preserve_format
+    ):
+        return self.to(
+            device="cuda" if device is None else device,
+            non_blocking=non_blocking,
+            memory_format=memory_format,
+        )
+
+
+def placeholder_for(geometry: PleTableGeometry) -> PleTablePlaceholder:
+    """The parameter the loader installs: the table's geometry, no payload."""
+    return PleTablePlaceholder(geometry)
 
 
 class _PleDiskSource:
@@ -682,6 +760,15 @@ def require_ple_disk_residency(
         ):
             raise PleDiskError(
                 f"{name}: the PLE placeholder is {tuple(weight.shape)} {weight.dtype}, expected (0, {geometry.row_bytes}) uint8"
+            )
+        logical_shape = getattr(weight, "logical_shape", None)
+        if logical_shape is not None and tuple(logical_shape) != (
+            geometry.rows,
+            geometry.columns,
+        ):
+            raise PleDiskError(
+                f"{name}: the PLE placeholder carries logical shape {tuple(logical_shape)}, "
+                f"expected {(geometry.rows, geometry.columns)}"
             )
         if (
             int(module.num_embeddings) != expected_rows

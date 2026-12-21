@@ -47,6 +47,22 @@ def _payload(rows: int = _ROWS, seed: int = 7) -> bytes:
     return np.tile(block, (rows * _COLUMNS // ple.BLOCK_ELEMENTS, 1)).tobytes()
 
 
+_Q8_COLUMNS = 128
+_Q8_ROW_BYTES = _Q8_COLUMNS // 32 * 34
+
+
+def _q8_payload(rows: int = _ROWS, seed: int = 11) -> bytes:
+    """A valid Q8_0 payload: an fp16 scale of 1/64 followed by 32 signed code bytes per block."""
+    rng = np.random.default_rng(seed)
+    block = np.concatenate(
+        [
+            np.array([0x00, 0x24], dtype=np.uint8),
+            rng.integers(0, 256, 32, dtype=np.uint8),
+        ]
+    )
+    return np.tile(block, (rows * _Q8_COLUMNS // 32, 1)).tobytes()
+
+
 def _table(tmp_path, rows: int = _ROWS) -> tuple[PleTableGeometry, bytes]:
     payload = _payload(rows)
     path = tmp_path / "table.bin"
@@ -58,6 +74,22 @@ def _table(tmp_path, rows: int = _ROWS) -> tuple[PleTableGeometry, bytes]:
         rows=rows,
         columns=_COLUMNS,
         row_bytes=_ROW_BYTES,
+    )
+    return geometry, payload
+
+
+def _q8_table(tmp_path, rows: int = _ROWS) -> tuple[PleTableGeometry, bytes]:
+    payload = _q8_payload(rows)
+    path = tmp_path / "table_q8.bin"
+    path.write_bytes(b"\x5a" * _PREFIX + payload + b"\xa5" * 64)
+    geometry = PleTableGeometry(
+        path=path,
+        offset=_PREFIX,
+        nbytes=len(payload),
+        rows=rows,
+        columns=_Q8_COLUMNS,
+        row_bytes=_Q8_ROW_BYTES,
+        ggml_type=8,
     )
     return geometry, payload
 
@@ -157,7 +189,45 @@ def test_geometry_reads_a_header_and_fails_closed(tmp_path) -> None:
         geometry.columns,
         geometry.row_bytes,
     )
-    with pytest.raises(PleDiskError, match="IQ4_NL"):
+    # A type with no dequantizer is rejected, and every type with one is read with its own
+    # block geometry.
+    with pytest.raises(PleDiskError, match="no dequantizer"):
+        PleTableGeometry.from_header(
+            SimpleNamespace(
+                path="x",
+                data_start=0,
+                tensors=[
+                    SimpleNamespace(
+                        name=ple.GGUF_TENSOR,
+                        ggml_type=30,
+                        shape=(4, 160),
+                        nbytes=640,
+                        offset=0,
+                    )
+                ],
+            )
+        )
+    q8_geometry, q8_payload = _q8_table(tmp_path)
+    q8_parsed = PleTableGeometry.from_header(
+        SimpleNamespace(
+            path=str(q8_geometry.path),
+            data_start=q8_geometry.offset,
+            tensors=[
+                SimpleNamespace(
+                    name=ple.GGUF_TENSOR,
+                    ggml_type=8,
+                    shape=(_ROWS, _Q8_COLUMNS),
+                    nbytes=len(q8_payload),
+                    offset=0,
+                )
+            ],
+        )
+    )
+    assert q8_parsed.ggml_type == 8
+    assert q8_parsed.row_bytes == _Q8_ROW_BYTES == 136
+    assert (q8_parsed.rows, q8_parsed.columns) == (_ROWS, _Q8_COLUMNS)
+    # A byte count that cannot be the declared shape and type is rejected.
+    with pytest.raises(PleDiskError, match="stores 1 bytes"):
         PleTableGeometry.from_header(
             SimpleNamespace(
                 path="x",
@@ -173,7 +243,7 @@ def test_geometry_reads_a_header_and_fails_closed(tmp_path) -> None:
                 ],
             )
         )
-    with pytest.raises(PleDiskError, match="whole IQ4_NL blocks"):
+    with pytest.raises(PleDiskError, match="not whole"):
         PleTableGeometry.from_header(
             SimpleNamespace(
                 path="x",
@@ -206,6 +276,31 @@ def test_placeholder_holds_no_payload_and_keeps_its_geometry(tmp_path) -> None:
     # the loader rebuilds the parameter with `.to(...)`, which a packed subclass would refuse for an empty payload
     moved = weight.to(device="cpu", dtype=torch.uint8)
     assert moved.numel() == 0
+
+
+def test_placeholder_keeps_its_logical_shape_for_the_loader(tmp_path) -> None:
+    geometry, _ = _table(tmp_path)
+    weight = placeholder_for(geometry)
+    assert weight.logical_shape == (geometry.rows, geometry.columns)
+    moved = weight.to(device="cpu", dtype=torch.bfloat16)
+    assert moved.dtype == torch.uint8
+    assert tuple(moved.shape) == (0, geometry.row_bytes)
+    assert moved.logical_shape == (geometry.rows, geometry.columns)
+    assert not isinstance(weight, GgufQuantizedParameter)
+
+
+def test_q8_0_table_serves_the_same_rows_as_the_resident_payload(
+    tmp_path, monkeypatch
+) -> None:
+    geometry, payload = _q8_table(tmp_path)
+    ids = torch.randint(0, geometry.rows, (2, 48, 16), dtype=torch.long)
+    resident = _module(geometry, payload, resident=True)
+    expected = resident(ids)
+    state = _state(geometry)
+    monkeypatch.setattr(ple, "_STATE", {"state": state, "hooks_installed": False})
+    patched = _module(geometry, payload, resident=False)
+    assert torch.equal(patched(ids), expected)
+    assert torch.isfinite(expected).all()
 
 
 def test_source_materializes_the_placeholder_only(tmp_path) -> None:

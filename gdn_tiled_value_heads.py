@@ -37,9 +37,17 @@ from module_patching import require_complete_inventory
 _TILED_ARCHITECTURES = frozenset({"qwen35", "qwen35moe", "qwen4exp"})
 _VALUE_REORDER_TYPES = (TiledToGroupedRows, TiledToGroupedInputs)
 # Four per-head scalars (`A_log`, `dt_bias`, `in_proj_a`, `in_proj_b`) plus four value-axis tensors
-# (`in_proj_qkv`, `in_proj_z`, `conv1d`, `out_proj`). A load whose mapping drops a different number has
-# moved on, and the layout decision has to be revisited.
-_EXPECTED_VALUE_REORDERS = 8
+# (`in_proj_qkv`, `in_proj_z`, `conv1d`, `out_proj`) carry a top-level reorder. A load whose mapping
+# drops a different number has moved on, and the layout decision has to be revisited. `qwen4exp`
+# also fuses `in_proj_qkv`/`in_proj_z` into `attn_qkv_gate` and `in_proj_a`/`in_proj_b` into
+# `ssm_beta_alpha`, and those converters carry the same reorder inside `Split.post_ops`, which is the
+# second entry of the expectation: the top-level and nested counts are checked separately so a
+# mapping that moves a reorder from one form to the other cannot pass.
+_EXPECTED_VALUE_REORDERS: dict[str, tuple[int, int]] = {
+    "qwen35": (8, 0),
+    "qwen35moe": (8, 0),
+    "qwen4exp": (8, 4),
+}
 _GDN_TYPES = (Qwen4ExpTextGatedDeltaNet, Qwen3_5MoeGatedDeltaNet)
 # The native model kernels read `num_v_heads // num_k_heads` and pair a value head with key head
 # `value_head // groups` (grouped convention), so the unpatched reference path needs the tiled
@@ -55,27 +63,55 @@ _STATE: dict[str, Any] = {
     "layers": set(),
     "enabled": True,
     "configured": False,
+    "architecture": None,
     "dropped": 0,
+    "post_ops_dropped": 0,
 }
 
 
-def _strip_value_reorders(mapping: list[Any]) -> int:
-    """Drop every value-head reorder from one load's transforms, and return how many were dropped."""
+def _strip_post_ops(operation: Any) -> int:
+    """Drop every value-head reorder nested in one `Split.post_ops`, and return how many."""
 
+    post_ops = getattr(operation, "post_ops", None)
+    if not post_ops:
+        return 0
     dropped = 0
+    stripped: list[list[Any]] = []
+    for target_ops in post_ops:
+        kept = [op for op in target_ops if not isinstance(op, _VALUE_REORDER_TYPES)]
+        dropped += len(target_ops) - len(kept)
+        stripped.append(kept)
+    if dropped:
+        # A `Split` with nothing left to apply keeps no post_ops at all, which is the state a
+        # separate source tensor's converter would have been in.
+        operation.post_ops = stripped if any(stripped) else None
+    return dropped
+
+
+def _strip_value_reorders(mapping: list[Any]) -> tuple[int, int]:
+    """Drop every value-head reorder from one load's transforms.
+
+    Returns `(top_level, post_ops)`: the reorders dropped from the operations themselves and the
+    ones dropped from inside a `Split.post_ops`. Both forms are part of the same convention, so
+    both are checked against the architecture's expectation rather than only their sum.
+    """
+
+    top_level = 0
+    post_ops = 0
     for entry in mapping:
         operations = getattr(entry, "operations", None)
         if not operations:
             continue
-        kept = [
-            operation
-            for operation in operations
-            if not isinstance(operation, _VALUE_REORDER_TYPES)
-        ]
-        dropped += len(operations) - len(kept)
+        kept = []
+        for operation in operations:
+            if isinstance(operation, _VALUE_REORDER_TYPES):
+                top_level += 1
+                continue
+            post_ops += _strip_post_ops(operation)
+            kept.append(operation)
         if len(kept) != len(operations):
             entry.operations = kept
-    return dropped
+    return top_level, post_ops
 
 
 def _conversion_mapping(original):
@@ -83,13 +119,17 @@ def _conversion_mapping(original):
         transforms = original(gguf_arch, config)
         if gguf_arch not in _TILED_ARCHITECTURES:
             return transforms
-        dropped = _strip_value_reorders(transforms)
-        if dropped != _EXPECTED_VALUE_REORDERS:
+        expected = _EXPECTED_VALUE_REORDERS[gguf_arch]
+        top_level, post_ops = _strip_value_reorders(transforms)
+        if (top_level, post_ops) != expected:
             raise RuntimeError(
-                f"{_SUBJECT}: expected {_EXPECTED_VALUE_REORDERS} value-head reorders for "
-                f"{gguf_arch!r}, dropped {dropped}. The loader's mapping changed."
+                f"{_SUBJECT}: expected {expected[0]} top-level and {expected[1]} Split.post_ops "
+                f"value-head reorders for {gguf_arch!r}, dropped {top_level} and {post_ops}. "
+                f"The loader's mapping changed."
             )
-        _STATE["dropped"] = dropped
+        _STATE["architecture"] = gguf_arch
+        _STATE["dropped"] = top_level
+        _STATE["post_ops_dropped"] = post_ops
         return transforms
 
     return mapping
@@ -192,6 +232,7 @@ def report() -> dict[str, Any]:
     return {
         "configured": _STATE["configured"],
         "value_reorders_dropped": _STATE["dropped"],
+        "value_reorders_post_ops_dropped": _STATE["post_ops_dropped"],
         "tiled_rewrites": _STATE["rewrites"],
         "layers": len(_STATE["layers"]),
     }
@@ -203,8 +244,10 @@ def require_tiled_value_heads(
     """Fail closed unless the model runs the tiled convention and permutes nothing.
 
     The structural half of the check: the patches are installed, every GatedDeltaNet layer is
-    patched, and no loaded module wants an input permutation. `report` carries the runtime half - how
-    many layers actually took the tiled broadcast - which only a forward can fill in.
+    patched, the load's mapping dropped the reorders the architecture carries in both their
+    top-level and `Split.post_ops` forms, and no loaded module wants an input permutation.
+    `report` carries the runtime half - how many layers actually took the tiled broadcast - which
+    only a forward can fill in.
     """
 
     gdn_layers = [
@@ -216,6 +259,12 @@ def require_tiled_value_heads(
         if isinstance(module, GgufLinear)
         and getattr(module, "input_permutation", None) is not None
     ]
+    architecture = _STATE["architecture"]
+    if architecture is None:
+        raise RuntimeError(
+            f"{_SUBJECT}: no GGUF load has resolved a conversion mapping yet"
+        )
+    expected_top_level, expected_post_ops = _EXPECTED_VALUE_REORDERS[architecture]
     result = {
         "gdn_layers": len(gdn_layers),
         "permuted_modules": len(permuted),
@@ -225,7 +274,8 @@ def require_tiled_value_heads(
         result,
         {
             "configured": True,
-            "value_reorders_dropped": _EXPECTED_VALUE_REORDERS,
+            "value_reorders_dropped": expected_top_level,
+            "value_reorders_post_ops_dropped": expected_post_ops,
             "gdn_layers": expected_gdn_layers,
             "permuted_modules": 0,
         },

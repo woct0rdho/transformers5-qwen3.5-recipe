@@ -3,7 +3,7 @@
 Open weight AI is like open source software. Users not only run the weights, but also modify the weights. It matters to develop training framework for local hardware.
 
 GGUF is going to replace bitsandbytes as the base model format for low-VRAM LoRA training. I've tried to train, with no CPU offload:
-- Qwen3.6-35B-A3B in 16 GiB VRAM (implying it's more than enough to train Qwen3.5-122B-A10B in 64 GiB, and Qwen3.5-397B-A17B in 192 GiB)
+- Qwen3.6-35B-A3B in 16 GiB VRAM (implying it's more than enough to train Qwen3.5-122B-A10B in 64 GiB, and Qwen3.5-397B-A17B in 192 GiB. Also works with Qwen4-35B-A3B)
 - DeepSeek-V4-Flash (284B-A13B) in 90 GiB VRAM
 - Qwen3.8-Flash-Next (125B-A6B + 51B engram) in 40 GiB VRAM
 
@@ -35,6 +35,7 @@ DeepSeek-specific:
 Qwen4-Exp-specific:
 - GSQ-RCO Q2_0 quantization that only takes 35 GiB VRAM + 27 GiB engram, see https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main/Q2_0
 - QSA with Triton kernels, including bwd
+- Hyper-connection with fused Triton kernels
 - PLE on disk with prefetch
 
 Other notes:

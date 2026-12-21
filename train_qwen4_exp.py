@@ -36,13 +36,17 @@ from ple_disk_residency import (
 )
 from qwen4_exp_attention import configure_qwen4_exp_qsa_attention
 from qwen4_exp_fused_norms import configure_qwen4_exp_fused_norms
-from qwen4_exp_liger_hc import configure_qwen4_exp_hc_norm
+from qwen4_exp_liger_hc import (
+    configure_qwen4_exp_hc_injection,
+    configure_qwen4_exp_hc_norm,
+)
 from qwen4_exp_liger_loss import apply_qwen4_exp_liger_fused_linear_cross_entropy
 from qwen4_exp_lora import (
     QWEN4_EXP_TARGET_MODULES_PATTERN,
     configure_qwen4_exp_frozen_mmq,
     register_qwen4_exp_adapters,
 )
+from qwen4_exp_profiles import QWEN38_FLASH_NEXT
 
 script_dir = Path(__file__).resolve().parent
 
@@ -62,12 +66,14 @@ def fixed_length_lm_collator(examples):
 
 
 def main():
+    profile = QWEN38_FLASH_NEXT
     model_dir = Path.home() / "models/qwen4"
     gguf_file = "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
     gguf_engram = "Qwen3.8-Flash-Next-engram-IQ4_NL.gguf_file"
     # The Qwen3.8 tokenizer is the same as Qwen3.5/3.6
     dataset_dir = script_dir / "data_tokenized_qwen3.5"
     output_dir = script_dir / "out_qwen38"
+    ple_on_disk = True
     random_seed = 19260817
 
     set_seed(random_seed)
@@ -76,12 +82,8 @@ def main():
     configure_stock_checkpoint_layout()
     configure_tiled_value_heads()
 
-    # Off by default: this machine has room for the table, and keeping it resident is faster. Set
-    # QWEN4_PLE_ON_DISK=1 to keep the 26.82 GiB payload in the file and gather its rows per forward.
     configure_ple_disk_residency(
-        # The split backbone stores the per-layer embedding as a separate engram file.
-        checkpoint=model_dir / gguf_engram,
-        enabled=os.environ.get("QWEN4_PLE_ON_DISK") == "1",
+        checkpoint=model_dir / gguf_engram, enabled=ple_on_disk
     )
 
     tokenizer = AutoTokenizer.from_pretrained(
@@ -112,14 +114,15 @@ def main():
     model.config.output_router_logits = False
     model.config.router_aux_loss_coef = 0.0
 
-    if os.environ.get("QWEN4_PLE_ON_DISK") == "1":
+    if ple_on_disk:
         require_ple_disk_residency(model)
 
-    configure_fast_moe_ranking(model)
-    configure_qwen4_exp_frozen_mmq(model)
-    configure_qwen4_exp_fused_norms(model)
-    configure_qwen4_exp_hc_norm(model)
-    configure_qwen4_exp_qsa_attention(model)
+    configure_fast_moe_ranking(model, profile=profile)
+    configure_qwen4_exp_frozen_mmq(model, profile=profile)
+    configure_qwen4_exp_fused_norms(model, profile=profile)
+    configure_qwen4_exp_hc_injection(model, profile=profile)
+    configure_qwen4_exp_hc_norm(model, profile=profile)
+    configure_qwen4_exp_qsa_attention(model, profile=profile)
 
     lora_config = LoraConfig(
         task_type=TaskType.CAUSAL_LM,
@@ -128,10 +131,12 @@ def main():
         lora_alpha=4,
         use_rslora=False,
     )
-    register_qwen4_exp_adapters(lora_config, model, expert_prior="qwen3.8-learned")
+    register_qwen4_exp_adapters(
+        lora_config, model, expert_prior=profile.expert_prior, profile=profile
+    )
     model = get_peft_model(model, lora_config, autocast_adapter_dtype=False)
 
-    apply_qwen4_exp_liger_fused_linear_cross_entropy(model)
+    apply_qwen4_exp_liger_fused_linear_cross_entropy(model, profile=profile)
     configure_fused_preparation(model)
 
     model.print_trainable_parameters()
@@ -167,10 +172,8 @@ def main():
     )
 
     data_collator = fixed_length_lm_collator
-    if os.environ.get("QWEN4_PLE_ON_DISK") == "1":
-        # The collator runs on the host before the forward, while the previous step's kernels are still
-        # queued, which is where the PLE rows for the next batch are worth reading. The whole physical
-        # batch is prefetched, with its padding mask, so B1, B4 and B16 all start their read here.
+    if ple_on_disk:
+
         def prefetching_collator(features):
             batch = fixed_length_lm_collator(features)
             prefetch_ple_rows(model, batch["input_ids"], batch["attention_mask"])

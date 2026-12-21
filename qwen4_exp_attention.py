@@ -29,9 +29,11 @@ from module_patching import (
     patch_module_forwards,
     require_complete_inventory,
 )
+from qwen4_exp_profiles import QWEN38_FLASH_NEXT, Qwen4ExpProfile
 from qwen4_exp_qsa_prep import qsa_prep_attention_autograd
 
-EXPECTED_QSA_LAYERS = 12
+# The `Qwen3.8-Flash-Next` count, kept as a name for the tests. The gates read the profile.
+EXPECTED_QSA_LAYERS = QWEN38_FLASH_NEXT.qsa_layers
 EXPECTED_SEQUENCE_LENGTH = 2048
 EXPECTED_HEAD_DIM = 256
 SUPPORTED_BATCHES = frozenset({1, 4, 16})
@@ -153,11 +155,19 @@ def reference_attention_output(
     )[0]
 
 
-def _validate_qwen4_attention(name: str, module: Qwen4ExpTextAttention) -> None:
+def _validate_qwen4_attention(
+    name: str, module: Qwen4ExpTextAttention, profile: Qwen4ExpProfile
+) -> None:
     if module.head_dim != EXPECTED_HEAD_DIM:
         raise RuntimeError(
             f"Qwen4-Exp QSA attention {name!r} has head dim {module.head_dim}, "
             f"expected {EXPECTED_HEAD_DIM}."
+        )
+    expected_group = profile.query_heads // profile.kv_heads
+    if module.num_key_value_groups != expected_group:
+        raise RuntimeError(
+            f"Qwen4-Exp QSA attention {name!r} has {module.num_key_value_groups} query heads per "
+            f"KV head, expected {expected_group} for {profile.name}."
         )
     if module.num_key_value_groups not in SUPPORTED_GROUP_SIZES:
         raise RuntimeError(
@@ -170,20 +180,27 @@ def _validate_qwen4_attention(name: str, module: Qwen4ExpTextAttention) -> None:
         )
 
 
-_SPECS = (
-    ModulePatchSpec(
-        module_type=Qwen4ExpTextAttention,
-        forward=_qwen4_qsa_attention_forward,
-        handled_key="attention_layers",
-        validate=_validate_qwen4_attention,
-        marker=_MARKER,
-        freeze_weight=False,
-    ),
-)
+def _specs(profile: Qwen4ExpProfile) -> tuple[ModulePatchSpec[Any], ...]:
+    def validate(name: str, module: Qwen4ExpTextAttention) -> None:
+        _validate_qwen4_attention(name, module, profile)
+
+    return (
+        ModulePatchSpec(
+            module_type=Qwen4ExpTextAttention,
+            forward=_qwen4_qsa_attention_forward,
+            handled_key="attention_layers",
+            validate=validate,
+            marker=_MARKER,
+            freeze_weight=False,
+        ),
+    )
 
 
 def configure_qwen4_exp_qsa_attention(
-    model: torch.nn.Module, *, sequence_length: int = EXPECTED_SEQUENCE_LENGTH
+    model: torch.nn.Module,
+    *,
+    sequence_length: int = EXPECTED_SEQUENCE_LENGTH,
+    profile: Qwen4ExpProfile = QWEN38_FLASH_NEXT,
 ) -> dict[str, Any]:
     """Enable the QSA kernels on one already-loaded Qwen4-Exp model instance.
 
@@ -191,7 +208,7 @@ def configure_qwen4_exp_qsa_attention(
     outside them instead of quietly paying the reference path.
     """
 
-    report = patch_module_forwards(model, _SPECS)
+    report = patch_module_forwards(model, _specs(profile))
     report["sequence_length"] = EXPECTED_SEQUENCE_LENGTH
     report["batches"] = sorted(SUPPORTED_BATCHES)
     report["applied"] = sequence_length == EXPECTED_SEQUENCE_LENGTH
@@ -201,13 +218,13 @@ def configure_qwen4_exp_qsa_attention(
 def require_complete_qwen4_exp_qsa_attention(
     report: dict[str, Any],
     *,
-    expected_layers: int = EXPECTED_QSA_LAYERS,
+    profile: Qwen4ExpProfile = QWEN38_FLASH_NEXT,
     sequence_length: int | None = None,
 ) -> None:
     """Fail closed unless every Qwen4-Exp indexed attention layer was configured."""
 
     expected: dict[str, Any] = {
-        "attention_layers": expected_layers,
+        "attention_layers": profile.qsa_layers,
         "sequence_length": EXPECTED_SEQUENCE_LENGTH,
     }
     if sequence_length is not None:

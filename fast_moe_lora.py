@@ -28,13 +28,19 @@ import torch
 from aiter.ops.triton.gemm.grouped.gmm import gmm, ptgmm
 from peft import LoraConfig
 from peft.tuners.lora.layer import LoraLayer
-from torch_ggml_ops import grouped_mmq, grouped_mmq_pair
+from torch_ggml_ops import (
+    grouped_mmb_prepacked,
+    grouped_mmb_prepacked_pair,
+    grouped_mmq,
+    grouped_mmq_pair,
+)
 from transformers.integrations.gguf.gguf_quantized_parameter import (
     GgufQuantizedParameter,
 )
 from transformers.integrations.gguf.moe import ALL_GGUF_EXPERTS_FUNCTIONS, GgufExperts
 
 from fast_moe_routing import finalize_expert_routing, prepare_expert_routing
+from mmb_prepack import MMB_PREPACKED_ATTRIBUTE, MmbPrepackedParameter
 from moe_gmm_configs import gmm_config as _gmm_config
 from moe_gmm_configs import ptgmm_config as _ptgmm_config
 
@@ -273,6 +279,22 @@ def _native_grouped_arguments(
     return hidden_states, expert_indices, expert_offsets
 
 
+def _prepacked_bank(weight: GgufQuantizedParameter) -> torch.Tensor:
+    """One MMB-prepacked bank as the `[experts, bytes_per_expert]` tensor the kernel takes."""
+
+    if not isinstance(weight, MmbPrepackedParameter):
+        raise TypeError(
+            "The grouped MMB path requires MMB-prepacked expert weights. "
+            "Call configure_mmb_prepack() after loading the checkpoint."
+        )
+    if weight.requires_grad:
+        raise RuntimeError(
+            "Fast GGUF expert execution requires frozen packed base weights."
+        )
+    num_experts = int(weight.logical_shape[0])
+    return weight.as_subclass(torch.Tensor).reshape(num_experts, -1)
+
+
 def _base_grouped_linear(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -280,6 +302,8 @@ def _base_grouped_linear(
     expert_offsets: torch.Tensor,
     group_sizes: torch.Tensor,
     compute_dtype: torch.dtype,
+    *,
+    prepacked: bool = False,
 ) -> torch.Tensor:
     del group_sizes
     if not isinstance(weight, GgufQuantizedParameter):
@@ -296,6 +320,15 @@ def _base_grouped_linear(
     )
     quant_type = int(weight.quant_type)
     logical_shape = weight.logical_shape
+    if prepacked:
+        return grouped_mmb_prepacked(
+            hidden_states,
+            _prepacked_bank(weight),
+            expert_indices,
+            expert_offsets,
+            quant_type,
+            int(logical_shape[-2]),
+        )
     return grouped_mmq(
         hidden_states,
         weight.as_subclass(torch.Tensor),
@@ -314,6 +347,8 @@ def _base_grouped_pair(
     expert_offsets: torch.Tensor,
     group_sizes: torch.Tensor,
     compute_dtype: torch.dtype,
+    *,
+    prepacked: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if not isinstance(first_weight, GgufQuantizedParameter) or not isinstance(
         second_weight, GgufQuantizedParameter
@@ -332,6 +367,16 @@ def _base_grouped_pair(
         )
         quant_type = int(first_weight.quant_type)
         logical_shape = first_weight.logical_shape
+        if prepacked:
+            return grouped_mmb_prepacked_pair(
+                hidden_states,
+                _prepacked_bank(first_weight),
+                _prepacked_bank(second_weight),
+                expert_indices,
+                expert_offsets,
+                quant_type,
+                int(logical_shape[-2]),
+            )
         return grouped_mmq_pair(
             hidden_states,
             first_weight.as_subclass(torch.Tensor),
@@ -349,6 +394,7 @@ def _base_grouped_pair(
             expert_offsets,
             group_sizes,
             compute_dtype,
+            prepacked=prepacked,
         ),
         _base_grouped_linear(
             hidden_states,
@@ -357,6 +403,7 @@ def _base_grouped_pair(
             expert_offsets,
             group_sizes,
             compute_dtype,
+            prepacked=prepacked,
         ),
     )
 
@@ -667,6 +714,8 @@ def gguf_mmq_aiter_lora_forward(
         device=selected_hidden_states.device, dtype=torch.int32
     ).contiguous()
 
+    prepacked = bool(self.__dict__.get(MMB_PREPACKED_ATTRIBUTE, False))
+
     gate, up = _base_grouped_pair(
         selected_hidden_states,
         self.gate_proj,
@@ -675,6 +724,7 @@ def gguf_mmq_aiter_lora_forward(
         expert_offsets,
         group_sizes,
         self.compute_dtype,
+        prepacked=prepacked,
     )
 
     lora_weights = _gguf_moe_lora_weights
@@ -706,6 +756,7 @@ def gguf_mmq_aiter_lora_forward(
         expert_offsets,
         group_sizes,
         self.compute_dtype,
+        prepacked=prepacked,
     )
     if lora_weights is not None:
         down_delta = _lora_grouped_linear(

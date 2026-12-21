@@ -1,5 +1,6 @@
 """Tests for the fused grouped RMSNorm of the Qwen4-Exp hyper-connections."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -18,6 +19,7 @@ from qwen4_exp_liger_hc import (
     hc_norm_serves,
     require_complete_qwen4_exp_hc_norm,
 )
+from qwen4_exp_profiles import QWEN38_FLASH_NEXT
 
 SEQ = 2048
 HIDDEN = 2560
@@ -110,7 +112,9 @@ def test_configure_reports_the_connection_and_installs_the_patch() -> None:
 
     container = Container(module)
     report = configure_qwen4_exp_hc_norm(container)
-    require_complete_qwen4_exp_hc_norm(report, expected_connections=1)
+    require_complete_qwen4_exp_hc_norm(
+        report, profile=replace(QWEN38_FLASH_NEXT, hyper_connections=1)
+    )
     assert report["hyper_connections"] == 1
     assert report["group_size"] == HIDDEN
     assert getattr(module, _MARKER, False)

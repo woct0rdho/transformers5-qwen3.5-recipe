@@ -11,7 +11,10 @@ families, rank 4, BF16 factors) with two Qwen4-Exp-specific decisions:
   machinery, not the attention or MLP transforms this repository adapts.
 
 The routed experts use the shared grouped-MMQ base from `qwen4_exp_moe_lora.py`. This module also
-owns the frozen projections that are executed but not adapted.
+owns the frozen projections that are executed but not adapted. Which projections are packed, how
+many wrappers the surface holds and which expert prior it runs under are the checkpoint's
+`qwen4_exp_profiles.Qwen4ExpProfile`. The functions here take it and default to
+`QWEN38_FLASH_NEXT`.
 """
 
 import re
@@ -31,6 +34,7 @@ from module_patching import (
     require_complete_inventory,
 )
 from qwen4_exp_moe_lora import register_qwen4_exp_moe_lora
+from qwen4_exp_profiles import QWEN38_FLASH_NEXT, Qwen4ExpProfile
 
 QWEN4_EXP_TARGET_MODULES_PATTERN = (
     r"^(?!.*\.self_attn\.indexer\.index_qk_proj\.)(?:.*\.)?"
@@ -38,17 +42,20 @@ QWEN4_EXP_TARGET_MODULES_PATTERN = (
     r"|in_proj_qkv|in_proj_z|out_proj|experts)$"
 )
 
-EXPECTED_ORDINARY_WRAPPERS = 300
-EXPECTED_EXPERT_WRAPPERS = 48
-EXPECTED_ADAPTER_TENSORS = 792
-EXPECTED_RANK4_PARAMETERS = 699_678_720
-EXPECTED_NATIVE_MMQ_WRAPPERS = 300
-
 # Frozen packed projections that are executed but not adapted. The LM head is not one of them:
 # training reaches it through the chunked packed loss, and this forward only serves evaluation.
-_FROZEN_MMQ_SUFFIXES = (".ple.key_proj",)
+# The hyper-connection projections are listed for the checkpoints that store them packed instead of
+# BF16. Their 4-row `block_inject_weight` tail is deliberately absent, because no dense MMQ key
+# exists for four rows and the generic dequantize-then-multiply side is tiny there. A name only
+# matches when the weight is actually a packed parameter, so the same suffix tuple serves both
+# checkpoints: `Qwen3.8-Flash-Next` has BF16 hyper-connection projections and one packed PLE key
+# projection, `Qwen4-35B-A3B` has packed hyper-connection projections and a BF16 PLE key projection.
+_FROZEN_MMQ_SUFFIXES = (
+    ".ple.key_proj",
+    ".input_mix_weight_down",
+    ".input_mix_weight_up",
+)
 _FROZEN_MMQ_MARKER = "_patched_qwen4_exp_frozen_mmq"
-EXPECTED_FROZEN_MMQ = 1
 
 _TARGET_RE = re.compile(QWEN4_EXP_TARGET_MODULES_PATTERN)
 
@@ -62,8 +69,9 @@ def is_qwen4_exp_target(key: str) -> bool:
 def _matches_frozen_mmq(name: str, module: GgufLinear) -> bool:
     """Whether a frozen projection owns the native packed MMQ forward."""
 
-    del module
-    return f".{name}".endswith(_FROZEN_MMQ_SUFFIXES)
+    if not f".{name}".endswith(_FROZEN_MMQ_SUFFIXES):
+        return False
+    return isinstance(module.weight, GgufQuantizedParameter)
 
 
 def _frozen_mmq_forward(self: GgufLinear, input: torch.Tensor) -> torch.Tensor:
@@ -101,11 +109,17 @@ _FROZEN_MMQ_SPECS = (
 )
 
 
-def configure_qwen4_exp_frozen_mmq(model: torch.nn.Module) -> dict[str, Any]:
+def configure_qwen4_exp_frozen_mmq(
+    model: torch.nn.Module,
+    *,
+    profile: Qwen4ExpProfile = QWEN38_FLASH_NEXT,
+) -> dict[str, Any]:
     """Install the native packed MMQ forward on the frozen Qwen4-Exp projections.
 
     The modules stay ordinary frozen `GgufLinear` instances: no adapter is created for them, and
-    the patch fails closed instead of silently keeping the dequantize-and-multiply forward.
+    the patch fails closed instead of silently keeping the dequantize-and-multiply forward. The
+    profile carries the expected count, because which of the listed projections is packed is a
+    property of the checkpoint's quantization.
     """
 
     get_base_model = getattr(model, "get_base_model", None)
@@ -115,18 +129,26 @@ def configure_qwen4_exp_frozen_mmq(model: torch.nn.Module) -> dict[str, Any]:
     return report
 
 
-def require_complete_qwen4_exp_frozen_mmq(report: dict[str, Any]) -> None:
+def require_complete_qwen4_exp_frozen_mmq(
+    report: dict[str, Any],
+    *,
+    profile: Qwen4ExpProfile = QWEN38_FLASH_NEXT,
+) -> None:
     """Fail closed unless every frozen packed projection runs natively."""
 
     require_complete_inventory(
         report,
-        {"enabled": EXPECTED_FROZEN_MMQ},
+        {"enabled": profile.frozen_packed_mmq},
         subject="Qwen4-Exp frozen packed MMQ",
     )
 
 
 def register_qwen4_exp_adapters(
-    lora_config: LoraConfig, model: torch.nn.Module, *, expert_prior: str
+    lora_config: LoraConfig,
+    model: torch.nn.Module,
+    *,
+    expert_prior: str,
+    profile: Qwen4ExpProfile = QWEN38_FLASH_NEXT,
 ) -> LoraConfig:
     """Register ordinary and routed-expert wrappers for one Qwen4-Exp LoraConfig.
 
@@ -140,5 +162,7 @@ def register_qwen4_exp_adapters(
             f"{QWEN4_EXP_TARGET_MODULES_PATTERN!r}."
         )
     register_fast_lora(lora_config, model)
-    register_qwen4_exp_moe_lora(lora_config, model, expert_prior=expert_prior)
+    register_qwen4_exp_moe_lora(
+        lora_config, model, expert_prior=expert_prior, profile=profile
+    )
     return lora_config

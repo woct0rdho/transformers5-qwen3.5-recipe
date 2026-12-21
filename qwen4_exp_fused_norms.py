@@ -20,9 +20,15 @@ patching them would install a forward nothing calls.
 
 The 97 grouped norms inside the hyper-connections are served by that module's own forward, which owns
 the whole module, so this module counts them as skipped. What it serves is the 48 plain norms (24
-attention Q/K head, 24 indexer) and the three PLE grouped norms. The
-patched module classes, parameter names, shapes and dtypes are unchanged, so PEFT serialization, the
-frozen-base contract and the audit inventories stay valid.
+attention Q/K head, 24 indexer) and the three PLE grouped norms (the counts are the
+`Qwen3.8-Flash-Next` ones. `Qwen4-35B-A3B` has 40, 30 and 81 in the same roles). The patched module
+classes, parameter names, shapes and dtypes are unchanged, so PEFT serialization, the frozen-base
+contract and the audit inventories stay valid.
+
+The group width is read from the norm module. Both `qwen4exp` checkpoints set it to the hidden size,
+2560 on `Qwen3.8-Flash-Next` and 2048 on `Qwen4-35B-A3B`. 2560 is not a power of two, so its tile is
+the 4096-wide masked one. 2048 is, so the launch is an unmasked 2048-wide tile, one width less
+register pressure and no predicate on the loads and stores.
 """
 
 from typing import Any
@@ -39,14 +45,20 @@ from module_patching import (
     require_complete_inventory,
     require_cuda_weight,
 )
+from qwen4_exp_profiles import QWEN38_FLASH_NEXT, Qwen4ExpProfile
 
-_EXPECTED_RMSNORMS = 48
-_EXPECTED_GROUPED_RMSNORMS = 3
-_EXPECTED_SKIPPED_HYPER_CONNECTION_RMSNORMS = 97
+# The `Qwen3.8-Flash-Next` inventories, kept as names for the tests. The gates read the profile.
+_EXPECTED_RMSNORMS = QWEN38_FLASH_NEXT.plain_rmsnorms
+_EXPECTED_GROUPED_RMSNORMS = QWEN38_FLASH_NEXT.grouped_rmsnorms
+_EXPECTED_SKIPPED_HYPER_CONNECTION_RMSNORMS = (
+    QWEN38_FLASH_NEXT.hyper_connection_rmsnorms
+)
 _SUBJECT = "Qwen4-Exp fused norm"
-# The checkpoint's grouped geometry, which is what the launch configuration below is tuned for.
-_GROUP = 2560
-_GROUPED_WIDTH = 10240
+# The `Qwen3.8-Flash-Next` grouped geometry, which is what the tests build with. The kernels take
+# the group from each module and serve both hidden sizes below.
+_GROUP = QWEN38_FLASH_NEXT.hidden_size
+_GROUPED_WIDTH = QWEN38_FLASH_NEXT.hidden_size * QWEN38_FLASH_NEXT.hc_count
+_SUPPORTED_GROUPS = frozenset({2048, 2560})
 _SUPPORTED_ROWS = frozenset({2048, 8192, 32768})
 # One program per (row, group) pair. A group is 2560 wide, which is not a power of two, so the tile is
 # 4096 with a mask. One launch configuration serves every supported row count.
@@ -70,21 +82,34 @@ def _grouped_rms_norm_forward_kernel(
     groups,
     GROUP: tl.constexpr,
     BLOCK: tl.constexpr,
+    MASKED: tl.constexpr,
 ):
     row = tl.program_id(0)
     group = tl.program_id(1)
     offs = tl.arange(0, BLOCK)
     mask = offs < GROUP
     column = group * GROUP + offs
-    x = tl.load(x_ptr + row * stride_row + column, mask=mask, other=0.0).to(tl.float32)
+    if MASKED:
+        x = tl.load(x_ptr + row * stride_row + column, mask=mask, other=0.0).to(
+            tl.float32
+        )
+    else:
+        x = tl.load(x_ptr + row * stride_row + column).to(tl.float32)
     invr = tl.rsqrt(tl.sum(x * x, axis=0) / GROUP + eps)
     tl.store(invr_ptr + row * groups + group, invr)
-    weight = tl.load(weight_ptr + column, mask=mask, other=0.0).to(tl.float32)
-    tl.store(
-        out_ptr + row * stride_row + column,
-        (x * invr * (1.0 + weight)).to(out_ptr.dtype.element_ty),
-        mask=mask,
-    )
+    if MASKED:
+        weight = tl.load(weight_ptr + column, mask=mask, other=0.0).to(tl.float32)
+        tl.store(
+            out_ptr + row * stride_row + column,
+            (x * invr * (1.0 + weight)).to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
+    else:
+        weight = tl.load(weight_ptr + column).to(tl.float32)
+        tl.store(
+            out_ptr + row * stride_row + column,
+            (x * invr * (1.0 + weight)).to(out_ptr.dtype.element_ty),
+        )
 
 
 @triton.jit
@@ -98,6 +123,7 @@ def _grouped_rms_norm_backward_kernel(
     groups,
     GROUP: tl.constexpr,
     BLOCK: tl.constexpr,
+    MASKED: tl.constexpr,
 ):
     row = tl.program_id(0)
     group = tl.program_id(1)
@@ -106,16 +132,24 @@ def _grouped_rms_norm_backward_kernel(
     column = group * GROUP + offs
     offset = row * stride_row + column
     invr = tl.load(invr_ptr + row * groups + group)
-    x_norm = tl.load(x_ptr + offset, mask=mask, other=0.0).to(tl.float32) * invr
-    dout = tl.load(dout_ptr + offset, mask=mask, other=0.0).to(tl.float32)
-    weight = tl.load(weight_ptr + column, mask=mask, other=0.0).to(tl.float32)
+    if MASKED:
+        x_norm = tl.load(x_ptr + offset, mask=mask, other=0.0).to(tl.float32) * invr
+        dout = tl.load(dout_ptr + offset, mask=mask, other=0.0).to(tl.float32)
+        weight = tl.load(weight_ptr + column, mask=mask, other=0.0).to(tl.float32)
+    else:
+        x_norm = tl.load(x_ptr + offset).to(tl.float32) * invr
+        dout = tl.load(dout_ptr + offset).to(tl.float32)
+        weight = tl.load(weight_ptr + column).to(tl.float32)
     # The whole group is in this program, so the norm's mean is a register reduction and dX needs no
     # second pass over the stream. The scale vector belongs inside the reduction: it is free within a
     # group, so the unweighted `mean(dout * x_norm)` is the gradient of a different function.
     scaled_dout = (1.0 + weight) * dout
     coefficient = tl.sum(scaled_dout * x_norm, axis=0) / GROUP
     dx = invr * (scaled_dout - x_norm * coefficient)
-    tl.store(dx_ptr + offset, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+    if MASKED:
+        tl.store(dx_ptr + offset, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+    else:
+        tl.store(dx_ptr + offset, dx.to(dx_ptr.dtype.element_ty))
 
 
 def _rows_and_shapes(x: torch.Tensor, group: int) -> tuple[int, int, int]:
@@ -140,6 +174,7 @@ class _GroupedRMSNormFunction(torch.autograd.Function):
         rows, groups, width = _rows_and_shapes(x, group)
         out = torch.empty_like(x)
         invr = torch.empty((rows, groups), dtype=torch.float32, device=x.device)
+        block = triton.next_power_of_2(group)
         _grouped_rms_norm_forward_kernel[(rows, groups)](
             x,
             weight,
@@ -149,7 +184,8 @@ class _GroupedRMSNormFunction(torch.autograd.Function):
             width,
             groups,
             GROUP=group,
-            BLOCK=triton.next_power_of_2(group),
+            BLOCK=block,
+            MASKED=block != group,
             num_warps=_NUM_WARPS,
             num_stages=_NUM_STAGES,
         )
@@ -166,6 +202,7 @@ class _GroupedRMSNormFunction(torch.autograd.Function):
         # expanded or otherwise strided tensor, and the kernel indexes rows with a linear stride.
         dout = dout.contiguous()
         dx = torch.empty_like(x)
+        block = triton.next_power_of_2(group)
         _grouped_rms_norm_backward_kernel[(rows, groups)](
             dout,
             x,
@@ -175,7 +212,8 @@ class _GroupedRMSNormFunction(torch.autograd.Function):
             width,
             groups,
             GROUP=group,
-            BLOCK=triton.next_power_of_2(group),
+            BLOCK=block,
+            MASKED=block != group,
             num_warps=_NUM_WARPS,
             num_stages=_NUM_STAGES,
         )
@@ -192,17 +230,17 @@ def grouped_rms_norm_serves(
     a gate failure instead of a silent fall back to the reference.
     """
 
-    if group_size != _GROUP:
+    if group_size not in _SUPPORTED_GROUPS:
         return False
     if not weight.is_floating_point() or weight.requires_grad:
         return False
-    if weight.numel() != _GROUPED_WIDTH:
+    if weight.ndim != 1 or weight.numel() % group_size:
         return False
-    if x.ndim == 0 or x.shape[-1] != _GROUPED_WIDTH:
+    if x.ndim == 0 or x.shape[-1] != weight.numel():
         return False
     if x.dtype != torch.bfloat16 or not x.is_contiguous():
         return False
-    return x.numel() // _GROUPED_WIDTH in _SUPPORTED_ROWS
+    return x.numel() // weight.numel() in _SUPPORTED_ROWS
 
 
 def _liger_rmsnorm_forward(
@@ -269,38 +307,58 @@ def _keep_reference(name: str, module: Qwen4ExpTextRMSNorm) -> None:
         setattr(module, _REFERENCE_ATTRIBUTE, module.forward)
 
 
-_SPECS = (
-    ModulePatchSpec(
-        module_type=Qwen4ExpTextRMSNorm,
-        forward=_grouped_rmsnorm_forward,
-        handled_key="grouped_rmsnorms",
-        matches=_is_grouped_rmsnorm,
-        accept=_is_served_grouped_rmsnorm,
-        skip_key="skipped_hyper_connection_rmsnorms",
-        validate=_validate_grouped_rmsnorm,
-        prepare=_keep_reference,
-    ),
-    ModulePatchSpec(
-        module_type=Qwen4ExpTextRMSNorm,
-        forward=_liger_rmsnorm_forward,
-        handled_key="rmsnorms",
-        matches=_is_plain_rmsnorm,
-        validate=_validate_rmsnorm,
-    ),
-)
+def _specs(profile: Qwen4ExpProfile) -> tuple[ModulePatchSpec[Any], ...]:
+    grouped_width = profile.hidden_size * profile.hc_count
+
+    def validate_grouped(name: str, module: Qwen4ExpTextRMSNorm) -> None:
+        _validate_grouped_rmsnorm(name, module)
+        if module.group_size != profile.hidden_size:
+            raise RuntimeError(
+                f"Qwen4-Exp grouped RMSNorm {name!r} has group size {module.group_size}, "
+                f"expected {profile.hidden_size}"
+            )
+        if module.weight.numel() != grouped_width:
+            raise RuntimeError(
+                f"Qwen4-Exp grouped RMSNorm {name!r} is {module.weight.numel()} wide, "
+                f"expected {grouped_width}"
+            )
+
+    return (
+        ModulePatchSpec(
+            module_type=Qwen4ExpTextRMSNorm,
+            forward=_grouped_rmsnorm_forward,
+            handled_key="grouped_rmsnorms",
+            matches=_is_grouped_rmsnorm,
+            accept=_is_served_grouped_rmsnorm,
+            skip_key="skipped_hyper_connection_rmsnorms",
+            validate=validate_grouped,
+            prepare=_keep_reference,
+        ),
+        ModulePatchSpec(
+            module_type=Qwen4ExpTextRMSNorm,
+            forward=_liger_rmsnorm_forward,
+            handled_key="rmsnorms",
+            matches=_is_plain_rmsnorm,
+            validate=_validate_rmsnorm,
+        ),
+    )
 
 
-def configure_qwen4_exp_fused_norms(model: torch.nn.Module) -> dict[str, Any]:
+def configure_qwen4_exp_fused_norms(
+    model: torch.nn.Module,
+    *,
+    profile: Qwen4ExpProfile = QWEN38_FLASH_NEXT,
+) -> dict[str, Any]:
     """Install the fused norm kernels on one loaded Qwen4-Exp model instance."""
 
-    report = patch_module_forwards(model, _SPECS)
+    report = patch_module_forwards(model, _specs(profile))
     report["liger"] = {
         "offset": _LIGER_OFFSET,
         "casting_mode": _LIGER_CASTING_MODE,
         "in_place": _LIGER_IN_PLACE,
     }
-    report["group"] = _GROUP
-    report["grouped_width"] = _GROUPED_WIDTH
+    report["group"] = profile.hidden_size
+    report["grouped_width"] = profile.hidden_size * profile.hc_count
     report["rows"] = sorted(_SUPPORTED_ROWS)
     return report
 
@@ -308,22 +366,18 @@ def configure_qwen4_exp_fused_norms(model: torch.nn.Module) -> dict[str, Any]:
 def require_complete_qwen4_exp_fused_norms(
     report: dict[str, Any],
     *,
-    expected_rmsnorms: int = _EXPECTED_RMSNORMS,
-    expected_grouped_rmsnorms: int = _EXPECTED_GROUPED_RMSNORMS,
-    expected_skipped_hyper_connection_rmsnorms: int = (
-        _EXPECTED_SKIPPED_HYPER_CONNECTION_RMSNORMS
-    ),
+    profile: Qwen4ExpProfile = QWEN38_FLASH_NEXT,
 ) -> None:
     """Fail closed unless the fixed Qwen4-Exp norm inventory was handled."""
 
     require_complete_inventory(
         report,
         {
-            "rmsnorms": expected_rmsnorms,
-            "grouped_rmsnorms": expected_grouped_rmsnorms,
-            "skipped_hyper_connection_rmsnorms": (
-                expected_skipped_hyper_connection_rmsnorms
-            ),
+            "rmsnorms": profile.plain_rmsnorms,
+            "grouped_rmsnorms": profile.grouped_rmsnorms,
+            "skipped_hyper_connection_rmsnorms": profile.hyper_connection_rmsnorms,
+            "group": profile.hidden_size,
+            "grouped_width": profile.hidden_size * profile.hc_count,
         },
         subject=_SUBJECT,
     )

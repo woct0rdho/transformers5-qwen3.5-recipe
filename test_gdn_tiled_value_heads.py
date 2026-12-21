@@ -12,13 +12,16 @@ from typing import Any, cast
 import torch
 from transformers.integrations.gguf import utils as gguf_utils
 from transformers.integrations.gguf.gguf_conversion_mapping import (
+    Split,
     TiledToGroupedInputs,
     TiledToGroupedRows,
+    WeightConverter,
     _qwen35,
 )
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedDeltaNet
 
 from gdn_tiled_value_heads import (
+    _strip_value_reorders,
     configure_tiled_value_heads,
     grouped_broadcast,
     report,
@@ -194,3 +197,50 @@ def test_the_tiled_expansion_only_happens_inside_a_gated_delta_net_forward() -> 
     # One more layer took the tiled broadcast, with two expansions: the query and the key.
     assert after["layers"] == before["layers"] + 1
     assert after["tiled_rewrites"] >= before["tiled_rewrites"] + 2
+
+
+def test_fused_split_post_ops_are_dropped_and_counted_separately() -> None:
+    """`qwen4exp` fuses two sources and carries the reorder inside `Split.post_ops`.
+
+    The top-level count is the same eight as `qwen35`. The four nested ones are the `attn_qkv_gate`
+    and `ssm_beta_alpha` splits. Dropping them leaves the splits' targets intact and removes the
+    post_ops entirely.
+    """
+
+    configure_tiled_value_heads()
+    config = _config()
+    config.get_text_config = lambda: config
+    mapping = gguf_utils.get_gguf_conversion_mapping("qwen4exp", cast(Any, config))
+    splits = [
+        operation
+        for entry in mapping
+        if len(getattr(entry, "target_patterns", ())) == 2
+        for operation in (getattr(entry, "operations", None) or [])
+        if isinstance(operation, Split)
+    ]
+    # The two hyper-connection down/inject splits never carried a reorder. The two fused
+    # projection splits did, and both must come out of the strip with nothing left to apply.
+    assert len(splits) == 4
+    assert all(operation.post_ops is None for operation in splits)
+    state = report()
+    assert state["value_reorders_dropped"] == 8
+    assert state["value_reorders_post_ops_dropped"] == 4
+
+
+def test_strip_value_reorders_removes_nested_post_ops() -> None:
+    split = Split(
+        dim=0,
+        post_ops=[
+            [TiledToGroupedRows(2, 2)],
+            [TiledToGroupedRows(2, 2), TiledToGroupedRows(2, 2)],
+        ],
+    )
+    converter = WeightConverter(
+        source_patterns=r"\.toy\.weight",
+        target_patterns=["a.weight", "b.weight"],
+        operations=[split],
+    )
+    top_level, post_ops = _strip_value_reorders([converter])
+    assert (top_level, post_ops) == (0, 3)
+    assert converter.operations == [split]
+    assert split.post_ops is None

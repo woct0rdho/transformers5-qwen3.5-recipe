@@ -20,11 +20,10 @@ from transformers.integrations.gguf.modules import GgufLinear
 from fast_lora import FastGgufLoraLinear, packed_mmq_linear
 from gguf_support import dequantize_gguf_tensor
 from qwen4_exp_lora import (
-    EXPECTED_FROZEN_MMQ,
-    EXPECTED_NATIVE_MMQ_WRAPPERS,
     configure_qwen4_exp_frozen_mmq,
     require_complete_qwen4_exp_frozen_mmq,
 )
+from qwen4_exp_profiles import QWEN4_35B, QWEN38_FLASH_NEXT
 from test_support import require_grad
 
 _OUT_FEATURES = 2560
@@ -172,5 +171,70 @@ def test_an_input_permutation_keeps_the_generic_base_forward() -> None:
 
 
 def test_the_wired_inventory_constants_are_explicit() -> None:
-    assert EXPECTED_NATIVE_MMQ_WRAPPERS == 300
-    assert EXPECTED_FROZEN_MMQ == 1
+    assert QWEN38_FLASH_NEXT.native_mmq_ordinary_wrappers == 300
+    assert QWEN38_FLASH_NEXT.frozen_packed_mmq == 1
+    assert QWEN4_35B.native_mmq_ordinary_wrappers == 250
+    assert QWEN4_35B.frozen_packed_mmq == 162
+    assert QWEN4_35B.ordinary_wrappers == 250
+    assert QWEN4_35B.expert_wrappers == 40
+    assert QWEN4_35B.trainable_parameters == 235_479_040
+
+
+def test_frozen_mmq_gate_reads_the_profile_count() -> None:
+    module = _packed_linear(_real_weight())
+    model = _PleToy(module)
+    report = configure_qwen4_exp_frozen_mmq(model)
+    # One packed PLE key projection is the Qwen3.8-Flash-Next inventory. Qwen4-35B-A3B has a
+    # floating PLE key projection and packed hyper-connection projections instead.
+    require_complete_qwen4_exp_frozen_mmq(report, profile=QWEN38_FLASH_NEXT)
+    with pytest.raises(RuntimeError, match="incomplete"):
+        require_complete_qwen4_exp_frozen_mmq(report, profile=QWEN4_35B)
+
+
+def test_hyper_connection_projections_take_the_native_forward_when_packed() -> None:
+    class _HyperConnection(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.input_mix_weight_down = _packed_linear(_real_weight())
+            self.input_mix_weight_up = _packed_linear(_real_weight())
+            self.block_inject_weight = _packed_linear(
+                np.zeros((4, _IN_FEATURES), dtype=np.float32)
+            )
+
+    class _Root(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hyper_connection_mixer = _HyperConnection()
+
+    root = _Root()
+    report = configure_qwen4_exp_frozen_mmq(root)
+    assert sorted(report["paths"]) == [
+        "hyper_connection_mixer.input_mix_weight_down",
+        "hyper_connection_mixer.input_mix_weight_up",
+    ]
+    assert not getattr(
+        root.hyper_connection_mixer.block_inject_weight,
+        "_patched_qwen4_exp_frozen_mmq",
+        False,
+    )
+
+
+def test_a_floating_ple_key_projection_is_not_matched() -> None:
+    base = GgufLinear(
+        8,
+        4,
+        bias=False,
+        device="cuda",
+        dtype=torch.bfloat16,
+        compute_dtype=torch.bfloat16,
+        floating_weight=True,
+    )
+    base.weight = torch.nn.Parameter(
+        torch.zeros((4, 8), dtype=torch.bfloat16, device="cuda"), requires_grad=False
+    )
+    model = _PleToy(base)
+    report = configure_qwen4_exp_frozen_mmq(model)
+    assert report["enabled"] == 0
+    assert report["paths"] == []
+    with pytest.raises(RuntimeError, match="incomplete"):
+        require_complete_qwen4_exp_frozen_mmq(report, profile=QWEN4_35B)

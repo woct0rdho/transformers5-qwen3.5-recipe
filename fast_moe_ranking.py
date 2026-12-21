@@ -4,8 +4,10 @@ The optimized training workloads are sequence length 2,048 at physical batches
 1, 4, and 16:
 - Qwen3.5/3.6: `[2048|8192|32768, 2048]` hidden states, 256 experts,
   top-8 selection, and 16,384/65,536/262,144 routed rows.
-- Qwen4-Exp: `[2048|8192|32768, 2560]` hidden states, 512 experts, top-10
-  selection, and 98,304/393,216/1,572,864 rows over its 48 layers.
+- Qwen4-Exp (`Qwen3.8-Flash-Next`): `[2048|8192|32768, 2560]` hidden states,
+  512 experts, top-10 selection, and 98,304/393,216/1,572,864 rows over its 48
+  layers. `Qwen4-35B-A3B` shares the 256-expert top-8 geometry with Qwen3.5/3.6
+  (2048 hidden, 40 layers).
 - DeepSeek V4 learned routers: `[2048|8192|32768, 4096]` hidden states,
   256 experts, top-6 sqrt-softplus-plus-correction-bias selection, and
   12,288/49,152/196,608 routed rows.
@@ -50,13 +52,13 @@ from module_patching import (
     patch_module_forwards,
     require_complete_inventory,
 )
+from qwen4_exp_profiles import QWEN38_FLASH_NEXT, Qwen4ExpProfile
 
 _NUM_EXPERTS = 256
 _SEQUENCE_LENGTH = 2048
 _MAX_TOKENS = 16 * _SEQUENCE_LENGTH
 _QWEN_HIDDEN_SIZE = 2048
 _QWEN_TOP_K = 8
-_QWEN4_HIDDEN_SIZE = 2560
 _QWEN4_TOP_K = 10
 _DEEPSEEK_HIDDEN_SIZE = 4096
 _DEEPSEEK_TOP_K = 6
@@ -585,7 +587,6 @@ def _bind_router_expert_prior(
 
 
 _EXPECTED_QWEN_ROUTERS = 40
-_EXPECTED_QWEN4_ROUTERS = 48
 _EXPECTED_DEEPSEEK_TOPK_ROUTERS = 40
 _EXPECTED_DEEPSEEK_HASH_ROUTERS = 3
 _QWEN_ROUTER_MARKER = "_patched_qwen_router"
@@ -603,13 +604,19 @@ def _validate_qwen_router(name: str, module: Qwen3_5MoeTopKRouter) -> None:
         raise RuntimeError(f"Qwen router {name!r} does not match 2048/256/top-8.")
 
 
-def _validate_qwen4_router(name: str, module: Qwen4ExpTextTopKRouter) -> None:
+def _validate_qwen4_router(
+    name: str, module: Qwen4ExpTextTopKRouter, profile: Qwen4ExpProfile
+) -> None:
     if (
-        module.hidden_dim != _QWEN4_HIDDEN_SIZE
-        or module.num_experts != 512
-        or module.top_k != _QWEN4_TOP_K
+        module.hidden_dim != profile.hidden_size
+        or module.num_experts != profile.router_experts
+        or module.top_k != profile.router_top_k
     ):
-        raise RuntimeError(f"Qwen4 router {name!r} does not match 2560/512/top-10.")
+        raise RuntimeError(
+            f"Qwen4 router {name!r} does not match "
+            f"{profile.hidden_size}/{profile.router_experts}/top-{profile.router_top_k} "
+            f"for {profile.name}."
+        )
     if module.weight.device.type != "cuda":
         raise RuntimeError(f"Qwen4 router {name!r} requires a CUDA/ROCm weight")
     if not module.norm_topk_prob:
@@ -639,9 +646,14 @@ def _validate_deepseek_router(
 
 
 def _router_specs(
-    base: torch.nn.Module, scoring_func: Any
+    base: torch.nn.Module,
+    scoring_func: Any,
+    profile: Qwen4ExpProfile = QWEN38_FLASH_NEXT,
 ) -> tuple[ModulePatchSpec[Any], ...]:
     """Build the router specs, binding the owning experts prior on every pass."""
+
+    def validate_qwen4(name: str, module: Qwen4ExpTextTopKRouter) -> None:
+        _validate_qwen4_router(name, module, profile)
 
     def bind(prior: str):
         def prepare(name: str, module: torch.nn.Module) -> None:
@@ -672,7 +684,7 @@ def _router_specs(
             module_type=Qwen4ExpTextTopKRouter,
             forward=_qwen4_router_forward,
             handled_key="qwen4",
-            validate=_validate_qwen4_router,
+            validate=validate_qwen4,
             marker=_QWEN4_ROUTER_MARKER,
             freeze_weight=False,
         ),
@@ -697,7 +709,11 @@ def _router_specs(
     )
 
 
-def configure_fast_moe_ranking(model: torch.nn.Module) -> dict[str, Any]:
+def configure_fast_moe_ranking(
+    model: torch.nn.Module,
+    *,
+    profile: Qwen4ExpProfile = QWEN38_FLASH_NEXT,
+) -> dict[str, Any]:
     """Install the fixed-shape Qwen or DeepSeek routing-gate implementation."""
 
     get_base_model = getattr(model, "get_base_model", None)
@@ -706,16 +722,19 @@ def configure_fast_moe_ranking(model: torch.nn.Module) -> dict[str, Any]:
     model_type = getattr(config, "model_type", None)
     scoring_func = getattr(config, "scoring_func", None)
 
-    report = patch_module_forwards(base, _router_specs(base, scoring_func))
+    report = patch_module_forwards(base, _router_specs(base, scoring_func, profile))
     report["paths"] = {
         key: sorted(names) for key, names in report["handled_by_key"].items()
     }
-    require_complete_fast_moe_ranking(report, model_type)
+    require_complete_fast_moe_ranking(report, model_type, profile=profile)
     return report
 
 
 def require_complete_fast_moe_ranking(
-    report: dict[str, Any], model_type: str | None = None
+    report: dict[str, Any],
+    model_type: str | None = None,
+    *,
+    profile: Qwen4ExpProfile = QWEN38_FLASH_NEXT,
 ) -> None:
     """Fail closed unless every router of the model family was handled."""
 
@@ -725,7 +744,9 @@ def require_complete_fast_moe_ranking(
         )
     elif model_type == "qwen4_exp_text":
         require_complete_inventory(
-            report, {"qwen4": _EXPECTED_QWEN4_ROUTERS}, subject="Qwen4-Exp router"
+            report,
+            {"qwen4": profile.decoder_layers},
+            subject="Qwen4-Exp router",
         )
     elif model_type == "deepseek_v4":
         require_complete_inventory(
